@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       site_url:
-        description: 'Target Anime Website URL (Default: https://www.rareanimes.mov)'
+        description: 'Target Anime Website URL (Default: https://www.rareanimes.foo)'
         required: false
-        default: 'https://www.rareanimes.mov'
+        default: 'https://www.rareanimes.foo'
       max_items:
         description: 'Kitne anime posts scan karne hain (Default: 120)'
         required: false
@@ -47,7 +47,7 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_DATABASE_ID: "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841"
-          ANIME_SITE_URL: ${{ github.event.inputs.site_url || 'https://www.rareanimes.mov' }}
+          ANIME_SITE_URL: ${{ github.event.inputs.site_url || 'https://www.rareanimes.foo' }}
           MAX_ANIME_PER_RUN: ${{ github.event.inputs.max_items || '120' }}
           TARGET_TITLE: ${{ github.event.inputs.target_title || '' }}
           RUN_WEEKLY_CLEANUP: ${{ github.event.inputs.weekly_cleanup || 'false' }}
@@ -90,7 +90,7 @@ jobs:
           SOFT_DEADLINE_SEC = 26 * 60
           RECHECK_DEADLINE_SEC = 18 * 60
 
-          DEFAULT_SITE_URL = (os.environ.get("ANIME_SITE_URL") or "https://www.rareanimes.mov").rstrip("/")
+          DEFAULT_SITE_URL = (os.environ.get("ANIME_SITE_URL") or "https://www.rareanimes.foo").rstrip("/")
           FIREBASE_DATABASE_ID = os.environ.get(
               "FIREBASE_DATABASE_ID",
               "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841",
@@ -188,6 +188,22 @@ jobs:
                   }
               )
               return session
+
+
+          def resolve_effective_base_url(session, base_url: str) -> str:
+              """Auto-detect domain redirects (e.g. rareanimes.mov -> rareanimes.foo) so future domain moves don't break scraping."""
+              for probe in (f"{base_url}/category/animes/", f"{base_url}/"):
+                  try:
+                      r = session.get(probe, timeout=12, allow_redirects=True)
+                      p = urlparse(r.url or "")
+                      if p.scheme in ("http", "https") and p.netloc:
+                          final_base = f"{p.scheme}://{p.netloc}".rstrip("/")
+                          if _site_host(final_base) != _site_host(base_url):
+                              log(f"[Site] Domain redirect detected: {base_url} -> {final_base}")
+                          return final_base
+                  except Exception as e:
+                      log(f"[Site][Warn] Redirect check failed for {probe}: {e}")
+              return base_url
 
 
           def init_firestore_db():
@@ -314,6 +330,30 @@ jobs:
           # ---------------------------------------------------------------- link resolving
 
           _RZ_PAT = r"(?:multiquality/\?url=|ziptron\.php/\?|razorshell\.space/(?:embed|downlead)/)([A-Za-z0-9_-]+)"
+          _WRAPPER_HINTS = ("codedew.com", "animetoonhindi.com", "/zipper/")
+          _EP_LINK_SKIP_HOSTS = (
+              "t.me", "telega.one", "telegram", "discord.gg", "discord.com",
+              "facebook.com", "twitter.com", "x.com", "instagram.com", "youtube.com", "youtu.be",
+          )
+          _EP_LABEL_HINTS = (
+              "hubcloud", "multquality", "multiquality", "dlbeta", "watchbeta",
+              "watchnow", "watch", "stream", "download", "fast",
+          )
+
+
+          def _is_episode_candidate_link(href: str, inner_clean: str, post_host: str = "") -> bool:
+              href_lower = (href or "").lower().strip()
+              if not href_lower.startswith("http"):
+                  return False
+              if any(bad in href_lower for bad in _EP_LINK_SKIP_HOSTS):
+                  return False
+              if post_host and _site_host(href_lower) == post_host:
+                  return False
+              if any(d in href_lower for d in ("codedew.com", "animetoonhindi.com", "/zipper/", "hubcloud", "gamerxyt", "razorshell", "pixeldrain")):
+                  return True
+              if "?url=" in href_lower and any(k in inner_clean for k in _EP_LABEL_HINTS):
+                  return True
+              return False
 
 
           def resolve_codedew_to_hubcloud(session, codedew_url: str, post_url: str = ""):
@@ -324,17 +364,26 @@ jobs:
               if any(k in lower_url for k in ["hubcloud", "razorshell.space", "pixeldrain.net", "gamerxyt"]):
                   return codedew_url
 
+              is_wrapper = any(k in lower_url for k in _WRAPPER_HINTS)
+
               try:
                   req_headers = {"Referer": post_url or f"{DEFAULT_SITE_URL}/"}
-                  r1 = session.get(codedew_url, headers=req_headers, timeout=10)
+                  r1 = session.get(codedew_url, headers=req_headers, timeout=10, allow_redirects=True)
+                  if is_direct_host(r1.url):
+                      return r1.url
                   if not r1.ok:
-                      return codedew_url if "codedew.com" in lower_url else None
+                      return codedew_url if is_wrapper else None
 
                   h1 = r1.text
 
                   direct_hub = re.findall(r"href=[\"'](https?://[^/]*hubcloud[^\s\"']+)[\"']", h1, re.I)
                   if direct_hub:
                       return html.unescape(direct_hub[0])
+
+                  for cand1 in re.findall(r"data-href=[\"']([^\"']+)[\"']", h1):
+                      t1 = html.unescape(cand1)
+                      if "hubcloud" in t1.lower():
+                          return t1
 
                   rz = re.search(_RZ_PAT, h1, re.I)
                   if rz:
@@ -344,8 +393,10 @@ jobs:
                       r"href=[\"']([^\"']*ad_done=1[^\"']*)[\"']", h1
                   )
                   if step1_links:
-                      step2_url = urljoin(codedew_url, html.unescape(step1_links[0]))
-                      r2 = session.get(step2_url, headers={"Referer": codedew_url}, timeout=10)
+                      step2_url = urljoin(r1.url or codedew_url, html.unescape(step1_links[0]))
+                      r2 = session.get(step2_url, headers={"Referer": r1.url or codedew_url}, timeout=10, allow_redirects=True)
+                      if is_direct_host(r2.url):
+                          return r2.url
                       if r2.ok:
                           h2 = r2.text
 
@@ -370,12 +421,13 @@ jobs:
               except Exception:
                   pass
 
-              return codedew_url if "codedew.com" in lower_url else None
+              return codedew_url if is_wrapper else None
 
 
-          def extract_raw_hubcloud_episode_map(post_html: str):
+          def extract_raw_hubcloud_episode_map(post_html: str, post_url: str = ""):
               episodes_raw = {}
               episodes_titles = {}
+              post_host = _site_host(post_url) if post_url else ""
 
               blocks = re.split(r"(Episode\s*0*\d+[^<\n]*)", post_html, flags=re.I)
               current_ep = 1
@@ -413,7 +465,7 @@ jobs:
                           inner_clean = re.sub(r"<[^>]+>", "", inner).strip().lower()
                           href_lower = href.lower()
 
-                          if not any(d in href_lower for d in ["codedew.com", "hubcloud", "gamerxyt", "razorshell", "pixeldrain"]):
+                          if not _is_episode_candidate_link(href, inner_clean, post_host):
                               continue
 
                           if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel"]) or "untouched" in href_lower or href_lower.endswith(".zip"):
@@ -422,9 +474,9 @@ jobs:
                           priority = 5
                           if "hubcloud" in inner_clean or "hubcloud" in href_lower:
                               priority = 1
-                          elif "multquality" in inner_clean or "multiquality" in inner_clean:
-                              priority = 2
                           elif "dlbeta" in inner_clean or "watchbeta" in inner_clean:
+                              priority = 2
+                          elif "multquality" in inner_clean or "multiquality" in inner_clean:
                               priority = 3
                           elif any(k in inner_clean for k in ["watch", "stream", "download", "fast"]):
                               priority = 4
@@ -447,16 +499,16 @@ jobs:
                   for href, inner in a_tags:
                       inner_clean = re.sub(r"<[^>]+>", "", inner).strip().lower()
                       href_lower = href.lower()
-                      if not any(d in href_lower for d in ["codedew.com", "hubcloud", "gamerxyt", "razorshell", "pixeldrain"]):
+                      if not _is_episode_candidate_link(href, inner_clean, post_host):
                           continue
-                      if any(bad in inner_clean for bad in ["untouched", "zip", "telegram"]) or "untouched" in href_lower or href_lower.endswith(".zip"):
+                      if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel"]) or "untouched" in href_lower or href_lower.endswith(".zip"):
                           continue
                       priority = 5
                       if "hubcloud" in inner_clean or "hubcloud" in href_lower:
                           priority = 1
-                      elif "multquality" in inner_clean or "multiquality" in inner_clean:
-                          priority = 2
                       elif "dlbeta" in inner_clean or "watchbeta" in inner_clean:
+                          priority = 2
+                      elif "multquality" in inner_clean or "multiquality" in inner_clean:
                           priority = 3
                       fallback_links.append((priority, href))
 
@@ -483,7 +535,7 @@ jobs:
 
                   candidates = raw_ep_map[ep_num]
                   real_stream = None
-                  weak_stream = None  # razorshell / codedew / gamerxyt jaisa non-direct link (sirf last resort)
+                  weak_stream = None  # razorshell / codedew / animetoonhindi / gamerxyt jaisa non-direct link (sirf last resort)
                   seen_c = set()
                   for candidate_link in candidates[:6]:
                       if candidate_link in seen_c:
@@ -495,7 +547,7 @@ jobs:
                       if is_direct_host(got):
                           real_stream = got
                           break
-                      if weak_stream is None and any(k in got.lower() for k in ["razorshell.space", "codedew.com", "gamerxyt"]):
+                      if weak_stream is None and any(k in got.lower() for k in ["razorshell.space", "codedew.com", "animetoonhindi.com", "/zipper/", "gamerxyt"]):
                           weak_stream = got
                   if not real_stream:
                       real_stream = weak_stream
@@ -511,7 +563,7 @@ jobs:
 
           def fetch_anime_post_details(session, post_url: str):
               try:
-                  r = session.get(post_url, timeout=12)
+                  r = session.get(post_url, timeout=12, allow_redirects=True)
                   if not r.ok:
                       log(f"  [Warn] Post HTTP {r.status_code}: {post_url}")
                       return None
@@ -528,7 +580,7 @@ jobs:
                   synopsis = (og_desc.get("content") or "").strip() if og_desc else ""
 
                   return {
-                      "url": post_url,
+                      "url": r.url or post_url,
                       "html": html_text,
                       "raw_title": raw_title,
                       "poster": poster,
@@ -543,7 +595,7 @@ jobs:
 
           JUNK_SLUGS = {
               "home", "about", "about-us", "contact", "contact-us", "privacy-policy", "privacy",
-              "dmca", "disclaimer", "terms", "terms-of-service", "request", "sitemap",
+              "dmca", "disclaimer", "terms", "terms-of-service", "request", "sitemap", "a-z-list",
           }
 
 
@@ -572,15 +624,23 @@ jobs:
               return urlparse(url).netloc.lower().replace("www.", "")
 
 
-          def _extract_post_links(html_text: str, base_url: str):
-              host = _site_host(base_url)
+          def _site_origin(url: str) -> str:
+              p = urlparse(url or "")
+              if p.scheme in ("http", "https") and p.netloc:
+                  return f"{p.scheme}://{p.netloc}"
+              return (url or "").rstrip("/")
+
+
+          def _extract_post_links(html_text: str, page_url: str):
+              origin = _site_origin(page_url)
+              host = _site_host(origin)
               soup = BeautifulSoup(html_text or "", "lxml")
               anchors = soup.select("article .entry-title a, article h2 a, article h3 a, article a[rel=bookmark]")
               if not anchors:
                   anchors = soup.select("article a[href]")
               out, seen = [], set()
               for a in anchors:
-                  href = urljoin(base_url + "/", (a.get("href") or "").strip())
+                  href = urljoin(origin + "/", (a.get("href") or "").strip())
                   href = href.split("#")[0].split("?")[0]
                   if not href.startswith("http") or _site_host(href) != host:
                       continue
@@ -598,13 +658,13 @@ jobs:
               seen = set()
               collected = []
 
-              pages_to_check = [f"{anime_cat_url}/"] + [f"{anime_cat_url}/page/{i}/" for i in range(2, 31)]
+              pages_to_check = [f"{anime_cat_url}/"] + [f"{anime_cat_url}/page/{i}/" for i in range(2, 36)]
               consecutive_fail = 0
               for page_url in pages_to_check:
                   if len(collected) >= MAX_ANIME_PER_RUN:
                       break
                   try:
-                      r = session.get(page_url, timeout=12)
+                      r = session.get(page_url, timeout=12, allow_redirects=True)
                       if not r.ok:
                           consecutive_fail += 1
                           log(f"  [Warn] {page_url} -> HTTP {r.status_code}")
@@ -613,9 +673,9 @@ jobs:
                               break
                           continue
                       consecutive_fail = 0
-                      links = _extract_post_links(r.text, base_url)
+                      links = _extract_post_links(r.text, r.url or page_url)
                       if not links:
-                          log(f"  [Warn] {page_url}: koi post link nahi mila (page {len(r.text)} bytes) - last page ya selector change.")
+                          log(f"  [Warn] {r.url or page_url}: koi post link nahi mila (page {len(r.text)} bytes) - last page ya selector change.")
                           break
                       for clean_url in links:
                           if clean_url in seen:
@@ -638,26 +698,26 @@ jobs:
               if target.lower().startswith("http"):
                   return [target.split("?")[0].rstrip("/") + "/"]
               try:
-                  r = session.get(f"{base_url}/?s={quote_plus(target)}", timeout=12)
+                  r = session.get(f"{base_url}/?s={quote_plus(target)}", timeout=12, allow_redirects=True)
               except Exception as e:
                   log(f"ERROR: Search failed: {e}")
                   return []
               if not r.ok:
                   log(f"ERROR: Search HTTP {r.status_code} on {base_url}")
                   return []
-              links = _extract_post_links(r.text, base_url)
+              links = _extract_post_links(r.text, r.url or base_url)
               words = _norm_title(target).split()
               matched = [u for u in links if all(w in _norm_title(urlparse(u).path) for w in words)]
               return matched or links[:1]
 
 
-          def discover_all_seasons_for_series(session, base_url: str, clean_title: str, post_html: str, seen_urls: set):
+          def discover_all_seasons_for_series(session, base_url: str, clean_title: str, post_html: str, seen_urls: set, post_url: str = ""):
               if is_title_blocked(clean_title):
                   return []
 
               discovered = []
               clean_slug = re.sub(r"[^a-z0-9]+", "-", clean_title.lower()).strip("-")
-              host = _site_host(base_url)
+              host = _site_host(post_url or base_url)
 
               if post_html:
                   direct_links = re.findall(r"href=[\"'](https?://[^\s\"'#?]+)[\"']", post_html, re.I)
@@ -675,10 +735,10 @@ jobs:
               for p in range(1, 4):
                   search_url = f"{base_url}/?s={query}" if p == 1 else f"{base_url}/page/{p}/?s={query}"
                   try:
-                      r = session.get(search_url, timeout=10)
+                      r = session.get(search_url, timeout=10, allow_redirects=True)
                       if not r.ok:
                           continue
-                      for clean_url in _extract_post_links(r.text, base_url):
+                      for clean_url in _extract_post_links(r.text, r.url or search_url):
                           if clean_url in seen_urls:
                               continue
                           if clean_slug and clean_slug in clean_url.lower():
@@ -752,6 +812,7 @@ jobs:
                   r = session.get(
                       f"{FALLBACK_SITE_URL}/?s={quote_plus(clean_title)}",
                       timeout=12, headers={"Referer": FALLBACK_SITE_URL + "/"},
+                      allow_redirects=True,
                   )
               except Exception as e:
                   _fb_search_failed(str(e))
@@ -1188,6 +1249,7 @@ jobs:
                   details = fetch_anime_post_details(session, post_url)
                   if not details or not details["raw_title"]:
                       continue
+                  post_url = details["url"]
 
                   clean_title, season_number, language, year = sanitize_anime_title(details["raw_title"])
                   if is_title_blocked(clean_title) or is_title_blocked(details["raw_title"]):
@@ -1212,7 +1274,7 @@ jobs:
                           log(f"  [Origin] '{clean_title}' not confirmed as Japanese/Korean/Chinese anime ({verdict}, {origin_cc}) - skipping.")
                           continue
 
-                  raw_ep_map, raw_ep_titles = extract_raw_hubcloud_episode_map(details["html"])
+                  raw_ep_map, raw_ep_titles = extract_raw_hubcloud_episode_map(details["html"], post_url)
                   if not raw_ep_map:
                       log(f"  [Info] No stream links on primary page for '{clean_title}' - trying fallback site.")
 
@@ -1278,11 +1340,9 @@ jobs:
                       log(f"  [Already Added] '{clean_title}' Season {season_number} has all {len(raw_ep_map)} episodes. Skipping!")
                       continue
 
-                  # FIX: season discovery ab "Already Added" skip ke BAAD hota hai. Pehle har complete series par bhi
-                  # 3 search requests lagti thi -> time khatam -> category ke purane posts kabhi process hi nahi hote the.
                   if clean_title.lower() not in searched_series_titles:
                       searched_series_titles.add(clean_title.lower())
-                      related_urls = discover_all_seasons_for_series(session, DEFAULT_SITE_URL, clean_title, details["html"], seen_urls)
+                      related_urls = discover_all_seasons_for_series(session, DEFAULT_SITE_URL, clean_title, details["html"], seen_urls, post_url=post_url)
                       if related_urls:
                           log(f"  [Multi-Season Discovery] Found {len(related_urls)} companion season posts for '{clean_title}'!")
                           target_urls.extend(related_urls)
@@ -1461,7 +1521,6 @@ jobs:
                   d = doc.to_dict() or {}
                   if not doc.id.startswith("anime_"):
                       continue
-                  # FIX: pehle har run me fail hone wale sab titles dobara try hote the (run ka poora time waste).
                   if not link_recheck_due(d, days=2, key="razorFixTriedAt"):
                       continue
 
@@ -1567,12 +1626,15 @@ jobs:
           # ---------------------------------------------------------------- entry point
 
           def main():
+              global DEFAULT_SITE_URL
               log("=" * 65)
               log("CineNova Automated Anime Scraper & Auto-Publisher")
               log("=" * 65)
 
               db = init_firestore_db()
               session = create_http_session()
+              DEFAULT_SITE_URL = resolve_effective_base_url(session, DEFAULT_SITE_URL)
+              session.headers["Referer"] = f"{DEFAULT_SITE_URL}/"
               titles_ref = db.collection("titles")
 
               recover_wrongly_hidden(titles_ref)
