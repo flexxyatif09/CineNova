@@ -52,6 +52,8 @@ jobs:
           LINK_RECHECK_BUDGET: "80"
           DIRECT_HOSTS: "hubcloud,pixeldrain"
           KEEP_WRAPPER_LINKS: "true"
+          WRAPPER_STEP_DELAY: "4"
+          WRAPPER_MAX_STEPS: "4"
           BLOCKED_LINK_HOSTS: "razorshell"
           PYTHONUNBUFFERED: "1"
         run: |
@@ -350,6 +352,156 @@ jobs:
               return False
 
 
+          # ---------------------------------------------------------------- 2-step wrapper (animetoonhindi / codedew)
+          # Flow: Rareanimes "HubCloud" button -> animetoonhindi.com
+          #       -> Step 1/2 "Security Scan / Verifying Link Integrity"
+          #       -> Step 2/2 "Link Generation / Generating Secure Link"
+          #       -> hubcloud.mov/drive/<id>  (final link jo DB me save hota hai)
+
+          WRAPPER_STEP_DELAY = float(os.environ.get("WRAPPER_STEP_DELAY") or 4)
+          WRAPPER_MAX_STEPS = int(os.environ.get("WRAPPER_MAX_STEPS") or 4)
+          _WRAPPER_NEXT_LABELS = (
+              "continue", "get link", "generate", "unlock", "proceed", "next",
+              "verify", "download", "hubcloud", "click here", "ready",
+          )
+          _WRAPPER_NEXT_ATTRS = ("data-href", "data-url", "data-link", "data-target", "data-redirect", "data-next")
+          _WRAPPER_DEBUG = {"n": 0}
+
+
+          def _wrapper_next_candidates(text: str, base_url: str):
+              """Wrapper page se agle step ke possible URLs (button data-href, ad_done link, JS redirect, base64 etc.)."""
+              blob = html.unescape(text or "").replace("\\/", "/")
+              cands = []
+              try:
+                  soup = BeautifulSoup(text or "", "lxml")
+                  for el in soup.find_all(True):
+                      for attr in _WRAPPER_NEXT_ATTRS:
+                          v = (el.get(attr) or "").strip()
+                          if v:
+                              cands.append(v)
+                  for a in soup.find_all("a", href=True):
+                      href = a["href"].strip()
+                      label = a.get_text(" ", strip=True).lower()
+                      if re.search(r"ad_done=|[?&]step=|[?&]s=2|/step-?2|[?&]token=", href, re.I) or any(k in label for k in _WRAPPER_NEXT_LABELS):
+                          cands.append(href)
+              except Exception:
+                  pass
+              cands += re.findall(r"http-equiv=[\"']refresh[\"'][^>]*content=[\"'][^\"']*url=([^\"'>\s]+)", blob, re.I)
+              cands += re.findall(r"(?:location(?:\.href)?\s*=|location\.replace\(|location\.assign\(|window\.open\()\s*['\"]([^'\"]+)['\"]", blob)
+              cands += re.findall(
+                  r"(?:nextUrl|next_url|redirectUrl|redirect_url|targetUrl|target_url|finalUrl|final_url|downloadUrl|download_url|link)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                  blob, re.I,
+              )
+              cands += _b64_candidates(blob)
+
+              out, seen = [], set()
+              for c in cands:
+                  full = urljoin(base_url, (c or "").strip())
+                  low = full.lower()
+                  if not full.startswith("http") or full in seen or full == base_url:
+                      continue
+                  if not is_direct_host(full):
+                      if any(b in low for b in _HOP_SKIP) or any(b in low for b in _EP_LINK_SKIP_HOSTS):
+                          continue
+                      if re.search(r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?)(?:\?|$)", low):
+                          continue
+                  if is_blocked_host(full):
+                      continue
+                  seen.add(full)
+                  out.append(full)
+              # direct host wale URL sabse pehle
+              out.sort(key=lambda u: 0 if is_direct_host(u) else 1)
+              return out
+
+
+          def _wrapper_form_request(session, text: str, base_url: str, referer: str):
+              """Agar page par form hai (hidden token ke saath) to wahi submit karo."""
+              try:
+                  soup = BeautifulSoup(text or "", "lxml")
+                  for form in soup.find_all("form"):
+                      action = urljoin(base_url, (form.get("action") or "").strip() or base_url)
+                      data = {i.get("name"): i.get("value", "") for i in form.find_all("input") if i.get("name")}
+                      if not data and not form.get("action"):
+                          continue
+                      method = (form.get("method") or "get").lower()
+                      try:
+                          if method == "post":
+                              return session.post(action, data=data, headers={"Referer": referer}, timeout=15, allow_redirects=True)
+                          return session.get(action, params=data, headers={"Referer": referer}, timeout=15, allow_redirects=True)
+                      except Exception:
+                          continue
+              except Exception:
+                  pass
+              return None
+
+
+          def _wrapper_debug(r, depth: int):
+              if _WRAPPER_DEBUG["n"] >= 2:
+                  return
+              _WRAPPER_DEBUG["n"] += 1
+              hosts = sorted({urlparse(u).netloc for u in re.findall(r"https?://[^\s\"'<>\\)]+", html.unescape(r.text or ""))})[:20]
+              log(f"    [Wrapper][Debug] Dead end at step {depth}: {r.url[:120]} ({len(r.text or '')} bytes). Hosts: {', '.join(hosts)}")
+              log("    [Wrapper][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text or "")[:3500] + " PAGE-SOURCE-END")
+
+
+          def resolve_multistep_wrapper(session, start_url: str, post_url: str = ""):
+              """animetoonhindi 2-step flow follow karke final hubcloud/pixeldrain link nikalta hai. Nahi mila to None."""
+              referer = post_url or f"{DEFAULT_SITE_URL}/"
+              queue = [(start_url, referer, 1)]
+              visited = set()
+              fetched = 0
+
+              while queue and fetched < 8:
+                  url, ref, depth = queue.pop(0)
+                  if url in visited or depth > WRAPPER_MAX_STEPS:
+                      continue
+                  visited.add(url)
+                  if is_direct_host(url):
+                      return url
+                  if depth > 1 and WRAPPER_STEP_DELAY > 0:
+                      time.sleep(WRAPPER_STEP_DELAY)  # pages "Verifying... / Preparing..." timer chalate hain
+
+                  try:
+                      r = session.get(url, headers={"Referer": ref}, timeout=15, allow_redirects=True)
+                  except Exception as e:
+                      log(f"    [Wrapper] Step {depth} request failed: {e}")
+                      continue
+                  fetched += 1
+
+                  for h in [x.url for x in getattr(r, "history", [])] + [r.url]:
+                      if is_direct_host(h):
+                          log(f"    [Wrapper] Step {depth}: redirect -> {h[:70]}")
+                          return h
+                  if not r.ok:
+                      log(f"    [Wrapper] Step {depth}: HTTP {r.status_code} {url[:70]}")
+                      continue
+
+                  found = _find_direct_urls(r.text)
+                  if found:
+                      log(f"    [Wrapper] Step {depth}: direct link mila -> {found[0][:70]}")
+                      return found[0]
+
+                  nxt = [u for u in _wrapper_next_candidates(r.text, r.url) if u not in visited]
+                  if not nxt:
+                      fr = _wrapper_form_request(session, r.text, r.url, r.url)
+                      if fr is not None:
+                          for h in [x.url for x in getattr(fr, "history", [])] + [fr.url]:
+                              if is_direct_host(h):
+                                  return h
+                          found = _find_direct_urls(fr.text)
+                          if found:
+                              return found[0]
+                          nxt = [u for u in _wrapper_next_candidates(fr.text, fr.url) if u not in visited]
+                  if not nxt:
+                      _wrapper_debug(r, depth)
+                      continue
+                  log(f"    [Wrapper] Step {depth} -> {len(nxt)} next candidate(s)")
+                  for u in nxt[:3]:
+                      queue.append((u, r.url, depth + 1))
+
+              return None
+
+
           def resolve_codedew_to_hubcloud(session, codedew_url: str, post_url: str = ""):
               if not codedew_url:
                   return None
@@ -359,6 +511,11 @@ jobs:
                   return codedew_url
 
               is_wrapper = any(k in lower_url for k in _WRAPPER_HINTS)
+
+              if is_wrapper:
+                  chained = resolve_multistep_wrapper(session, codedew_url, post_url)
+                  if chained:
+                      return chained
 
               try:
                   req_headers = {"Referer": post_url or f"{DEFAULT_SITE_URL}/"}
