@@ -436,12 +436,37 @@ jobs:
 
 
           def _wrapper_debug(r, depth: int):
-              if _WRAPPER_DEBUG["n"] >= 2:
+              if _WRAPPER_DEBUG["n"] >= 3:
                   return
               _WRAPPER_DEBUG["n"] += 1
               hosts = sorted({urlparse(u).netloc for u in re.findall(r"https?://[^\s\"'<>\\)]+", html.unescape(r.text or ""))})[:20]
-              log(f"    [Wrapper][Debug] Dead end at step {depth}: {r.url[:120]} ({len(r.text or '')} bytes). Hosts: {', '.join(hosts)}")
-              log("    [Wrapper][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text or "")[:3500] + " PAGE-SOURCE-END")
+              hdrs = {k: v for k, v in (getattr(r, "headers", {}) or {}).items() if k.lower() in ("server", "cf-ray", "cf-mitigated", "content-type", "location", "set-cookie", "x-powered-by")}
+              log(f"    [Wrapper][Debug] Dead end at step {depth}: HTTP {r.status_code} {r.url}")
+              log(f"    [Wrapper][Debug] Size={len(r.text or '')} bytes | Headers={str(hdrs)[:400]} | Hosts: {', '.join(hosts)}")
+              log("    [Wrapper][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text or "")[:5000] + " PAGE-SOURCE-END")
+
+
+          def _wrapper_get(session, url: str, ref: str):
+              """GET + agar 403 aaye to browser jaise full headers ke saath ek baar retry."""
+              r = session.get(url, headers={"Referer": ref}, timeout=15, allow_redirects=True)
+              if r.status_code != 403:
+                  return r
+              time.sleep(2)
+              hdrs = {
+                  "Referer": ref,
+                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                  "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8",
+                  "Upgrade-Insecure-Requests": "1",
+                  "Sec-Fetch-Dest": "document",
+                  "Sec-Fetch-Mode": "navigate",
+                  "Sec-Fetch-Site": "cross-site",
+                  "Sec-Fetch-User": "?1",
+              }
+              try:
+                  r2 = session.get(url, headers=hdrs, timeout=15, allow_redirects=True)
+                  return r2
+              except Exception:
+                  return r
 
 
           def resolve_multistep_wrapper(session, start_url: str, post_url: str = ""):
@@ -462,7 +487,7 @@ jobs:
                       time.sleep(WRAPPER_STEP_DELAY)  # pages "Verifying... / Preparing..." timer chalate hain
 
                   try:
-                      r = session.get(url, headers={"Referer": ref}, timeout=15, allow_redirects=True)
+                      r = _wrapper_get(session, url, ref)
                   except Exception as e:
                       log(f"    [Wrapper] Step {depth} request failed: {e}")
                       continue
@@ -474,6 +499,7 @@ jobs:
                           return h
                   if not r.ok:
                       log(f"    [Wrapper] Step {depth}: HTTP {r.status_code} {url[:70]}")
+                      _wrapper_debug(r, depth)
                       continue
 
                   found = _find_direct_urls(r.text)
@@ -1004,10 +1030,10 @@ jobs:
           def _debug_dead_end(r, depth, url):
               if depth == 0:
                   log(f"    [Link][Debug] No hubcloud/pixeldrain link via {urlparse(url).netloc} (final {r.url[:110]}, {len(r.text)} bytes)")
-                  if not _DEBUG_SEEN["dumped"] and len(r.text) < 6000:
+                  if not _DEBUG_SEEN["dumped"] and len(r.text) < 30000:
                       _DEBUG_SEEN["dumped"] = True
-                      log("    [Link][Debug] PAGE-URL " + r.url)
-                      log("    [Link][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text)[:3000] + " PAGE-SOURCE-END")
+                      log(f"    [Link][Debug] PAGE-URL {r.url} | HTTP {r.status_code} | server={r.headers.get('Server', '')}")
+                      log("    [Link][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text)[:5000] + " PAGE-SOURCE-END")
               else:
                   host = urlparse(r.url).netloc
                   if host not in _DEBUG_SEEN["hosts"]:
