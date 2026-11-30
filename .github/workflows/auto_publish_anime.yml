@@ -7,10 +7,6 @@ on:
   # GitHub Actions tab se manual run
   workflow_dispatch:
     inputs:
-      site_url:
-        description: 'Target Anime Website URL (Default: https://www.rareanimes.foo)'
-        required: false
-        default: 'https://www.rareanimes.foo'
       max_items:
         description: 'Kitne anime posts scan karne hain (Default: 120)'
         required: false
@@ -47,16 +43,15 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_DATABASE_ID: "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841"
-          ANIME_SITE_URL: ${{ github.event.inputs.site_url || 'https://www.rareanimes.foo' }}
+          ANIME_SITE_URL: "https://www.rareanimes.foo"
           MAX_ANIME_PER_RUN: ${{ github.event.inputs.max_items || '120' }}
           TARGET_TITLE: ${{ github.event.inputs.target_title || '' }}
           RUN_WEEKLY_CLEANUP: ${{ github.event.inputs.weekly_cleanup || 'false' }}
-          FALLBACK_SITE_URL: "https://animedubhindi.link"
           ORIGIN_CLEANUP: "unpublish"
-          ALLOW_UNKNOWN_ORIGIN: "false"
+          ALLOW_UNKNOWN_ORIGIN: "true"
           LINK_RECHECK_BUDGET: "80"
           DIRECT_HOSTS: "hubcloud,pixeldrain"
-          KEEP_WRAPPER_LINKS: "false"
+          KEEP_WRAPPER_LINKS: "true"
           BLOCKED_LINK_HOSTS: "razorshell"
           PYTHONUNBUFFERED: "1"
         run: |
@@ -98,8 +93,7 @@ jobs:
           MAX_ANIME_PER_RUN = int(os.environ.get("MAX_ANIME_PER_RUN") or 120)
           TARGET_TITLE = (os.environ.get("TARGET_TITLE") or "").strip()
           RUN_WEEKLY_CLEANUP = (os.environ.get("RUN_WEEKLY_CLEANUP") or "false").strip().lower() in ("true", "1", "yes")
-          ALLOW_UNKNOWN_ORIGIN = (os.environ.get("ALLOW_UNKNOWN_ORIGIN") or "false").strip().lower() in ("true", "1", "yes")
-          FALLBACK_SITE_URL = (os.environ.get("FALLBACK_SITE_URL") or "https://animedubhindi.link").rstrip("/")
+          ALLOW_UNKNOWN_ORIGIN = (os.environ.get("ALLOW_UNKNOWN_ORIGIN") or "true").strip().lower() in ("true", "1", "yes")
 
           USER_AGENT = (
               "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) "
@@ -675,7 +669,8 @@ jobs:
                       consecutive_fail = 0
                       links = _extract_post_links(r.text, r.url or page_url)
                       if not links:
-                          log(f"  [Warn] {r.url or page_url}: koi post link nahi mila (page {len(r.text)} bytes) - last page ya selector change.")
+                          snippet = " ".join((r.text or "")[:400].split())[:200]
+                          log(f"  [Warn] {r.url or page_url}: koi post link nahi mila (page {len(r.text)} bytes) - last page / selector change / Cloudflare block. Snippet: {snippet}")
                           break
                       for clean_url in links:
                           if clean_url in seen:
@@ -793,113 +788,6 @@ jobs:
               return existing_anime
 
 
-          # ---------------------------------------------------------------- fallback site (animedubhindi)
-
-          FB_STATE = {"disabled": False, "fail_titles": 0, "ok_titles": 0, "search_err": 0, "search_ok": 0}
-
-
-          def _fb_search_failed(reason: str):
-              FB_STATE["search_err"] += 1
-              log(f"  [Fallback][Warn] Search failed: {reason}")
-              if FB_STATE["search_err"] >= 6 and FB_STATE["search_ok"] == 0 and not FB_STATE["disabled"]:
-                  FB_STATE["disabled"] = True
-                  log("  [Fallback] Lagatar 6 searches fail (site block/down) - baaki run ke liye fallback band.")
-
-
-          def fallback_find_post(session, clean_title: str, season_number: int):
-              want = _norm_title(clean_title)
-              try:
-                  r = session.get(
-                      f"{FALLBACK_SITE_URL}/?s={quote_plus(clean_title)}",
-                      timeout=12, headers={"Referer": FALLBACK_SITE_URL + "/"},
-                      allow_redirects=True,
-                  )
-              except Exception as e:
-                  _fb_search_failed(str(e))
-                  return None
-              if not r.ok:
-                  _fb_search_failed(f"HTTP {r.status_code}")
-                  return None
-              FB_STATE["search_ok"] += 1
-              FB_STATE["search_err"] = 0
-              try:
-                  soup = BeautifulSoup(r.text, "lxml")
-                  partial = None
-                  for a in soup.select("article .entry-title a, article h2 a, article h3 a"):
-                      href = (a.get("href") or "").strip()
-                      title = a.get_text(" ", strip=True)
-                      if not href or is_title_blocked(title):
-                          continue
-                      c_title, c_season, _, _ = sanitize_anime_title(title)
-                      if c_season != season_number:
-                          continue
-                      n = _norm_title(c_title)
-                      if n == want:
-                          return href
-                      if partial is None and len(n) >= 4 and (want in n or n in want):
-                          partial = href
-                  return partial
-              except Exception as e:
-                  log(f"  [Fallback][Warn] Parse failed: {e}")
-                  return None
-
-
-          def fallback_find_episode_page(post_html: str):
-              soup = BeautifulSoup(post_html, "lxml")
-              anchors = soup.find_all("a", href=True)
-              for a in anchors:
-                  if "adhlinks" in a["href"].lower():
-                      return a["href"].strip()
-              for a in anchors:
-                  label = a.get_text(" ", strip=True).lower()
-                  if "download" in label and "watch" in label:
-                      return a["href"].strip()
-              return None
-
-
-          def _fb_quality_rank(label: str) -> int:
-              l = label.lower()
-              base = 0 if "720" in l else 1 if "480" in l else 2 if "1080" in l else 3
-              return base + (10 if ("x265" in l or "hevc" in l or "10bit" in l) else 0)
-
-
-          def parse_adhlinks_episodes(page_html: str):
-              # return: {ep_number: [(rank, kind_priority, href), ...]}
-              soup = BeautifulSoup(page_html, "lxml")
-              root = soup.body or soup
-              ep_re = re.compile(r"Episode\s*:?\s*0*(\d{1,4})", re.I)
-              q_re = re.compile(r"\b(?:480|720|1080|2160)\s*p\b", re.I)
-              eps = {}
-              cur_ep, cur_label = None, ""
-              for node in root.descendants:
-                  if isinstance(node, NavigableString):
-                      if node.find_parent("a"):
-                          continue
-                      t = str(node).strip()
-                      if not t:
-                          continue
-                      m = ep_re.search(t)
-                      if m and len(t) < 40:
-                          cur_ep, cur_label = int(m.group(1)), ""
-                      elif q_re.search(t):
-                          cur_label = t
-                      elif "watch online" in t.lower():
-                          cur_label = "watch"
-                  elif getattr(node, "name", None) == "a" and node.get("href") and cur_ep is not None:
-                      label = node.get_text(" ", strip=True).lower()
-                      href = node["href"].strip()
-                      if cur_label == "watch":
-                          continue
-                      if "hcloud" in label or "hubcloud" in label:
-                          kind = 0
-                      elif "multi" in label:
-                          kind = 1
-                      else:
-                          continue
-                      eps.setdefault(cur_ep, []).append((_fb_quality_rank(cur_label), kind, href))
-              return eps
-
-
           def _b64_candidates(text: str):
               toks = re.findall(r"atob\(\s*['\"]([A-Za-z0-9+/=_\-]{12,})['\"]\s*\)", text)
               toks += [unquote(t) for t in re.findall(
@@ -994,74 +882,6 @@ jobs:
                       return got
               _debug_dead_end(r, depth, url)
               return None
-
-
-          def resolve_fallback_link(session, href: str, referer: str):
-              if is_blocked_host(href):
-                  return None
-              if is_direct_host(href):
-                  return href
-              got = resolve_codedew_to_hubcloud(session, href, referer)
-              if got and is_direct_host(got):
-                  return got
-              return extract_direct_link(session, href, referer)
-
-
-          def fetch_from_animedubhindi(session, clean_title: str, season_number: int, wanted=None, skip=None):
-              skip = skip or set()
-              if FB_STATE["disabled"]:
-                  log("  [Fallback] Is run me band - skip.")
-                  return {}
-              result = {}
-              post_url = fallback_find_post(session, clean_title, season_number)
-              if not post_url:
-                  log(f"  [Fallback] '{clean_title}' S{season_number} not found on {FALLBACK_SITE_URL}")
-                  return result
-              log(f"  [Fallback] Matched post: {post_url}")
-              try:
-                  r1 = session.get(post_url, timeout=12, headers={"Referer": FALLBACK_SITE_URL + "/"})
-                  hub_url = fallback_find_episode_page(r1.text) if r1.ok else None
-                  if not hub_url:
-                      log("  [Fallback] Download/Watch button link not found on post.")
-                      return result
-                  r2 = session.get(urljoin(post_url, hub_url), timeout=15, headers={"Referer": post_url})
-                  if not r2.ok:
-                      log(f"  [Fallback] Episode page HTTP {r2.status_code}")
-                      return result
-                  eps = parse_adhlinks_episodes(r2.text)
-                  log(f"  [Fallback] Episode page parsed: {len(eps)} episodes (html {len(r2.text)} bytes)")
-              except Exception as e:
-                  log(f"  [Fallback][Warn] {e}")
-                  return result
-
-              consec_fail = 0
-              for ep in sorted(eps):
-                  if ep in skip or (wanted is not None and ep not in wanted):
-                      continue
-                  if time_used() > SOFT_DEADLINE_SEC:
-                      break
-                  if consec_fail >= 3 and not result:
-                      log("  [Fallback] Lagatar 3 episodes me link nahi mila - is title ka baaki skip.")
-                      break
-                  cands = [h for _, _, h in sorted(eps[ep], key=lambda x: (x[0], x[1]))][:4]
-                  for href in cands:
-                      url = resolve_fallback_link(session, urljoin(r2.url, href), r2.url)
-                      if url and link_status(session, url, r2.url) == "ok":
-                          result[ep] = url
-                          consec_fail = 0
-                          log(f"    [Ep {ep:02d}] Fallback stream -> {url[:60]}...")
-                          break
-                  else:
-                      consec_fail += 1
-                      log(f"    [Ep {ep:02d}] Fallback: no working link.")
-              if result:
-                  FB_STATE["ok_titles"] += 1
-              elif consec_fail >= 3:
-                  FB_STATE["fail_titles"] += 1
-                  if FB_STATE["fail_titles"] >= 4 and FB_STATE["ok_titles"] == 0:
-                      FB_STATE["disabled"] = True
-                      log("  [Fallback] 4 titles me ek bhi link nahi nikla - baaki run ke liye fallback band.")
-              return result
 
 
           # ---------------------------------------------------------------- origin check (AniList)
@@ -1268,7 +1088,7 @@ jobs:
                       continue
                   else:
                       verdict, origin_cc = anilist_origin(clean_title)
-                      if verdict == "unknown" and ALLOW_UNKNOWN_ORIGIN:
+                      if verdict in ("unknown", "error") and ALLOW_UNKNOWN_ORIGIN:
                           origin_cc = "ACCEPTED"
                       elif verdict != "asian":
                           log(f"  [Origin] '{clean_title}' not confirmed as Japanese/Korean/Chinese anime ({verdict}, {origin_cc}) - skipping.")
@@ -1276,7 +1096,7 @@ jobs:
 
                   raw_ep_map, raw_ep_titles = extract_raw_hubcloud_episode_map(details["html"], post_url)
                   if not raw_ep_map:
-                      log(f"  [Info] No stream links on primary page for '{clean_title}' - trying fallback site.")
+                      log(f"  [Info] No stream links found on rareanimes post for '{clean_title}'.")
 
                   existing_season_eps = {}
                   existing_ep_refs = {}
@@ -1298,7 +1118,7 @@ jobs:
                               continue
                           if s_url:
                               if is_blocked_host(s_url):
-                                  log(f"    [Ep {e_num:02d}] Saved link is blocked host ({urlparse(s_url).netloc}) -> dusri site se replace hoga.")
+                                  log(f"    [Ep {e_num:02d}] Saved link is blocked host ({urlparse(s_url).netloc}) -> rareanimes se dobara resolve hoga.")
                                   dead_eps.add(e_num)
                                   continue
                               if (not is_direct_host(s_url)) and link_recheck_due(ep_d, days=2, key="upgradeTriedAt"):
@@ -1364,7 +1184,7 @@ jobs:
                               episodes_map[_ep] = _deep
                               continue
                       if _st != "ok":
-                          log(f"    [Ep {_ep:02d}] Primary link {_st} -> fallback site try hoga.")
+                          log(f"    [Ep {_ep:02d}] Link {_st} -> skip (sirf rareanimes use hota hai).")
                           if _st == "not_direct":
                               wrapper_urls[_ep] = episodes_map[_ep]
                           episodes_map.pop(_ep)
@@ -1374,16 +1194,8 @@ jobs:
                   if missing_eps is not None:
                       missing_eps |= (gap_eps - set(episodes_map.keys()))
 
-                  if missing_eps is None or missing_eps:
-                      fb_eps = fetch_from_animedubhindi(
-                          session, clean_title, season_number,
-                          wanted=missing_eps,
-                          skip=set(existing_season_eps.keys()) | set(episodes_map.keys()),
-                      )
-                      for _ep, _url in fb_eps.items():
-                          episodes_map[_ep] = _url
-                      if fb_eps:
-                          log(f"  [Fallback] Added {len(fb_eps)} episodes from AnimeDubHindi.")
+                  if missing_eps:
+                      log(f"  [Missing] Episodes abhi rareanimes par resolve nahi hue: {sorted(missing_eps)} (agle run me retry)")
 
                   if (os.environ.get("KEEP_WRAPPER_LINKS") or "false").strip().lower() == "true":
                       for _ep, _u in wrapper_urls.items():
@@ -1501,99 +1313,6 @@ jobs:
               return published_count
 
 
-          # ---------------------------------------------------------------- Razorshell leftovers fixer
-
-          def fix_razorshell_leftovers(titles_ref, session):
-              log("\n" + "=" * 65)
-              log("[Razorshell Fixer] Purane razorshell links ko hubcloud/pixeldrain se replace kar raha hoon...")
-              log("=" * 65)
-              try:
-                  docs = list(titles_ref.where("type", "==", "series").stream())
-              except Exception as e:
-                  log(f"[Razorshell Fixer][Warn] Could not load titles: {e}")
-                  return
-
-              fixed_total = tried = 0
-              for doc in docs:
-                  if time_used() > SOFT_DEADLINE_SEC - 120:
-                      log("[Razorshell Fixer] Time budget reached, baaki agle run me.")
-                      break
-                  d = doc.to_dict() or {}
-                  if not doc.id.startswith("anime_"):
-                      continue
-                  if not link_recheck_due(d, days=2, key="razorFixTriedAt"):
-                      continue
-
-                  has_bad = is_blocked_host(str(d.get("videoUrl", "")))
-                  if not has_bad:
-                      try:
-                          for ep_doc in doc.reference.collection("episodes").limit(3).stream():
-                              ed = ep_doc.to_dict() or {}
-                              if is_blocked_host(str(ed.get("streamUrl") or ed.get("videoUrl") or "")):
-                                  has_bad = True
-                                  break
-                      except Exception:
-                          pass
-                  if not has_bad:
-                      continue
-
-                  title = d.get("title", doc.id)
-                  clean_t, _, _, _ = sanitize_anime_title(title)
-                  bad = {}  # season -> {ep: ref}
-                  good_url = None
-                  try:
-                      for ep_doc in doc.reference.collection("episodes").stream():
-                          ed = ep_doc.to_dict() or {}
-                          u = str(ed.get("streamUrl") or ed.get("videoUrl") or "")
-                          s_n = int(ed.get("seasonNumber", 1) or 1)
-                          e_n = int(ed.get("episodeNumber", 1) or 1)
-                          if is_blocked_host(u):
-                              bad.setdefault(s_n, {})[e_n] = ep_doc.reference
-                          elif is_direct_host(u) and not good_url:
-                              good_url = u
-                  except Exception as e:
-                      log(f"  [Razorshell Fixer][Warn] Episodes read failed for '{title}': {e}")
-                      continue
-
-                  tried += 1
-                  log(f"\n[Razorshell Fixer] '{title}' -> seasons with bad links: { {s: sorted(v) for s, v in bad.items()} }")
-                  first_fixed = None
-                  for s_num, ep_refs in sorted(bad.items()):
-                      fb = fetch_from_animedubhindi(session, clean_t, s_num, wanted=set(ep_refs.keys()))
-                      for ep_num, url in fb.items():
-                          ref = ep_refs.get(ep_num)
-                          if not ref:
-                              continue
-                          try:
-                              ref.set(
-                                  {
-                                      "videoUrl": url[:500],
-                                      "streamUrl": url[:500],
-                                      "isPublished": True,
-                                      "linkStatus": "ok",
-                                      "linkCheckedAt": firestore.SERVER_TIMESTAMP,
-                                      "updatedAt": firestore.SERVER_TIMESTAMP,
-                                  },
-                                  merge=True,
-                              )
-                              fixed_total += 1
-                              first_fixed = first_fixed or url
-                          except Exception as e:
-                              log(f"  [Razorshell Fixer][Warn] Write failed: {e}")
-
-                  upd = {"razorFixTriedAt": firestore.SERVER_TIMESTAMP}
-                  new_top = first_fixed or good_url
-                  if new_top and is_blocked_host(str(d.get("videoUrl", ""))):
-                      upd["videoUrl"] = new_top[:500]
-                      upd["trailerUrl"] = new_top[:500]
-                  try:
-                      doc.reference.update(upd)
-                  except Exception:
-                      pass
-
-              log(f"[Razorshell Fixer] Done. titles tried={tried}, episodes fixed={fixed_total}")
-
-
           # ---------------------------------------------------------------- recovery
 
           def recover_wrongly_hidden(titles_ref):
@@ -1667,9 +1386,6 @@ jobs:
                   log("WARNING: 0 posts mile - site GitHub IP ko block kar rahi hai ya HTML selectors badle hain (upar [Warn] lines dekho).")
 
               published_count = run_posts(session, titles_ref, existing_anime, target_urls, seen_urls)
-
-              if time_used() < SOFT_DEADLINE_SEC - 180:
-                  fix_razorshell_leftovers(titles_ref, session)
 
               log("\n" + "=" * 65)
               log(f"Anime Automation Finished! Total Series Published/Updated: {published_count}")
