@@ -176,21 +176,23 @@ jobs:
 
           FLARESOLVERR_URL = (os.environ.get("FLARESOLVERR_URL") or "").strip()
           _CF_STATS = {"flare_calls": 0, "flare_ok": 0, "curl_ok": 0}
-          MAX_FLARE_CALLS = 40
+          MAX_FLARE_CALLS = 150
 
 
-          def _is_cf_challenge(r) -> bool:
+          def _is_cf_challenge(r, strict: bool = False) -> bool:
               try:
                   code = int(getattr(r, "status_code", 0) or 0)
                   hdr = {str(k).lower(): str(v).lower() for k, v in (getattr(r, "headers", None) or {}).items()}
                   if hdr.get("cf-mitigated") == "challenge":
                       return True
                   if code in (403, 429, 503):
-                      body = (getattr(r, "text", "") or "")[:3000].lower()
-                      return any(m in body for m in (
+                      body = (getattr(r, "text", "") or "")[:4000].lower()
+                      if any(m in body for m in (
                           "just a moment", "cf-chl", "challenge-platform", "attention required",
                           "cf-browser-verification", "checking your browser", "turnstile",
-                      )) or hdr.get("server", "").startswith("cloudflare")
+                      )):
+                          return True
+                      return (not strict) and hdr.get("server", "").startswith("cloudflare")
               except Exception:
                   pass
               return False
@@ -204,6 +206,28 @@ jobs:
               resp.url = url
               resp.headers.update(headers or {})
               return resp
+
+
+          def flare_render(url: str, wait: int = 8):
+              """Real browser (FlareSolverr) me page kholta hai: JS chalta hai, redirect/countdown ke baad ka
+              (final_url, html) deta hai. Gateway pages (zipper) ke liye last-resort. Fail par None."""
+              if not FLARESOLVERR_URL or _CF_STATS["flare_calls"] >= MAX_FLARE_CALLS:
+                  return None
+              _CF_STATS["flare_calls"] += 1
+              try:
+                  fr = requests.post(
+                      FLARESOLVERR_URL,
+                      json={"cmd": "request.get", "url": url, "maxTimeout": 60000, "waitInSeconds": wait},
+                      timeout=110,
+                  )
+                  data = fr.json() if fr.ok else {}
+                  sol = data.get("solution") or {}
+                  if data.get("status") == "ok" and sol.get("response"):
+                      return sol.get("url") or url, sol.get("response")
+                  log(f"    [Link][Warn] Browser render fail: {str(data.get('message') or fr.status_code)[:120]}")
+              except Exception as e:
+                  log(f"    [Link][Warn] Browser render error: {e}")
+              return None
 
 
           class CFBypassSession:
@@ -228,7 +252,10 @@ jobs:
 
               def get(self, url, **kw):
                   r = self._base.get(url, **kw)
-                  if not self._is_site(url) or not _is_cf_challenge(r):
+                  if kw.get("stream"):
+                      return r  # link-alive check: body download nahi karna
+                  on_site = self._is_site(url)
+                  if not _is_cf_challenge(r, strict=not on_site):
                       return r
                   log(f"  [CF] Cloudflare challenge ({r.status_code}) on {url} -> bypass try ho raha hai")
 
@@ -243,7 +270,7 @@ jobs:
                           timeout=kw.get("timeout", 15) + 10,
                           allow_redirects=kw.get("allow_redirects", True),
                       )
-                      if not _is_cf_challenge(cr):
+                      if not _is_cf_challenge(cr, strict=not on_site):
                           _CF_STATS["curl_ok"] += 1
                           try:
                               for k, v in cr.cookies.items():
@@ -940,7 +967,7 @@ jobs:
               blob = html.unescape(text or "").replace("\\/", "/")
               hops = re.findall(r"http-equiv=[\"']refresh[\"'][^>]*content=[\"'][^\"']*url=([^\"'>\s]+)", blob, re.I)
               hops += re.findall(r"(?:location(?:\.href)?\s*=|location\.replace\(|window\.open\()\s*['\"]([^'\"]+)['\"]", blob)
-              if len(text or "") < 6000:
+              if len(text or "") < 12000:
                   for u in re.findall(r"https?://[^\s'\"<>\\)]+", blob):
                       low = u.lower()
                       if any(b in low for b in _HOP_SKIP) or re.search(r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?)(?:\?|$)", low):
@@ -963,16 +990,23 @@ jobs:
               return out
 
 
-          _DEBUG_SEEN = {"dumped": False, "hosts": set()}
+          _DEBUG_SEEN = {"dumped": 0, "hosts": set()}
+          _RENDERED = set()
+
+
+          def _dump_page_once(page_url: str, page_text: str, tag: str):
+              if _DEBUG_SEEN["dumped"] >= 3 or len(page_text or "") > 30000:
+                  return
+              _DEBUG_SEEN["dumped"] += 1
+              log(f"    [Link][Debug] PAGE-URL ({tag}) {page_url}")
+              log(f"    [Link][Debug] PAGE-SOURCE-START ({tag}) " + re.sub(r"\s+", " ", page_text or "")[:6000] + " PAGE-SOURCE-END")
 
 
           def _debug_dead_end(r, depth, url):
               if depth == 0:
-                  log(f"    [Link][Debug] No hubcloud/pixeldrain link via {urlparse(url).netloc} (final {r.url[:110]}, {len(r.text)} bytes)")
-                  if not _DEBUG_SEEN["dumped"] and len(r.text) < 6000:
-                      _DEBUG_SEEN["dumped"] = True
-                      log("    [Link][Debug] PAGE-URL " + r.url)
-                      log("    [Link][Debug] PAGE-SOURCE-START " + re.sub(r"\s+", " ", r.text)[:3000] + " PAGE-SOURCE-END")
+                  cf = " | CLOUDFLARE-CHALLENGE" if _is_cf_challenge(r) else ""
+                  log(f"    [Link][Debug] No hubcloud/pixeldrain link via {urlparse(url).netloc} (HTTP {r.status_code}{cf}, final {r.url[:110]}, {len(r.text)} bytes)")
+                  _dump_page_once(r.url, r.text, "plain")
               else:
                   host = urlparse(r.url).netloc
                   if host not in _DEBUG_SEEN["hosts"]:
@@ -1002,6 +1036,23 @@ jobs:
                   got = extract_direct_link(session, nxt, r.url, depth + 1, seen)
                   if got:
                       return got
+              if depth <= 1 and FLARESOLVERR_URL and r.url not in _RENDERED:
+                  _RENDERED.add(r.url)
+                  rendered = flare_render(r.url)
+                  if rendered:
+                      fin, page = rendered
+                      if is_direct_host(fin):
+                          log(f"    [Link] Browser render se direct link mila: {fin[:70]}")
+                          return fin
+                      found = _find_direct_urls(page)
+                      if found:
+                          log(f"    [Link] Browser render ke page se direct link mila: {found[0][:70]}")
+                          return found[0]
+                      for nxt in _next_hops(page, fin)[:3]:
+                          got = extract_direct_link(session, nxt, fin, depth + 1, seen)
+                          if got:
+                              return got
+                      _dump_page_once(fin, page, "rendered")
               _debug_dead_end(r, depth, url)
               return None
 
