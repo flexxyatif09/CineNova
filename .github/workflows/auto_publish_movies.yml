@@ -47,6 +47,7 @@ jobs:
           MAX_MOVIES_PER_RUN: ${{ github.event.inputs.max_items || '40' }}
           TARGET_TITLE: ${{ github.event.inputs.target_title || '' }}
           RUN_WEEKLY_CLEANUP: ${{ github.event.inputs.weekly_cleanup || 'false' }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
           #!/usr/bin/env python3
@@ -62,10 +63,10 @@ jobs:
           - Smart Genre & Rating Extraction from JSON-LD schema / article text / breadcrumbs.
           - Category Classifier: Trending, Featured, New Releases, Top Rated.
           - Clean Title Sanitizer & Strict Multi-Season/Episode Extraction.
-          - STRICT RESOLUTION HIERARCHY:
-            1. First Priority: 720p
-            2. Fallback Priority: 1080p (only if 720p is not present)
-            3. DISALLOWED: 480p is never selected.
+          - ALL QUALITIES: har movie / har episode ke liye 480p, 720p, 1080p, 2160p ke hubcloud + pixeldrain links
+            (Firestore field: qualityLinks). Primary stream (videoUrl): 720p -> 1080p -> 2160p -> 480p (last resort).
+          - ZIP RULE: BATCH/ZIP buttons aur zip/range links kabhi episodes me nahi jate; sirf-zip series add nahi hoti.
+          - CAST: TMDB se cast / director / writer + photo links (secret TMDB_API_KEY).
           """
 
           import datetime
@@ -74,7 +75,9 @@ jobs:
           import os
           import re
           import sys
-          from urllib.parse import quote_plus, urljoin
+          import difflib
+          import time
+          from urllib.parse import quote_plus, urljoin, urlparse
 
           import firebase_admin
           from bs4 import BeautifulSoup
@@ -319,243 +322,571 @@ jobs:
               return ""
 
 
-          def extract_stream_from_m4u_page(html_text: str):
-              """
-              Parses an m4ulinks page by quality sections:
-              Priority 1: 720p (User's preferred quality)
-              Priority 2: 1080p (Fallback if 720p is absent)
-              Priority 3: 2160p / 4K
-              480p is STRICTLY DISALLOWED ("na he 480p wali agar 720p na rahe to 1080p wali lena")!
-              """
-              sections = re.split(r"(<h[1-6][^>]*>[\s\S]*?</h[1-6]>)", html_text, flags=re.I)
-              quality_map = {"720p": [], "1080p": [], "2160p": [], "480p": [], "other": []}
-              current_q = "other"
-
-              for sec in sections:
-                  hm = re.search(r"<h[1-6][^>]*>([\s\S]*?)</h[1-6]>", sec, re.I)
-                  if hm:
-                      htxt = re.sub(r"<[^>]+>", "", hm.group(1)).lower()
-                      if "720p" in htxt:
-                          current_q = "720p"
-                      elif "1080p" in htxt:
-                          current_q = "1080p"
-                      elif "2160p" in htxt or "4k" in htxt:
-                          current_q = "2160p"
-                      elif "480p" in htxt:
-                          current_q = "480p"
-                      else:
-                          current_q = "other"
-                  else:
-                      links = re.findall(
-                          r"href=[\x27\"](https?://(?:hubcloud|vcloud|gdflix)[^\x27\"<>]+)[\x27\"]",
-                          sec,
-                          re.I,
-                      )
-                      clean = [u for u in links if "/drive/admin" not in u.lower()]
-                      if clean:
-                          quality_map[current_q].extend(clean)
-
-              # 1. First preference: 720p
-              cand_720 = [u for u in quality_map["720p"] if "hubcloud" in u.lower() or "vcloud" in u.lower()] or quality_map["720p"]
-              if cand_720:
-                  return cand_720[0]
-
-              # 2. Fallback: 1080p (if 720p does not exist)
-              cand_1080 = [u for u in quality_map["1080p"] if "hubcloud" in u.lower() or "vcloud" in u.lower()] or quality_map["1080p"]
-              if cand_1080:
-                  return cand_1080[0]
-
-              # 3. 2160p / 4K fallback
-              cand_4k = [u for u in quality_map["2160p"] if "hubcloud" in u.lower() or "vcloud" in u.lower()] or quality_map["2160p"]
-              if cand_4k:
-                  return cand_4k[0]
-
-              # 4. Fallback for un-headed pages (only if NOT 480p)
-              if quality_map["other"]:
-                  cand_other = [u for u in quality_map["other"] if "hubcloud" in u.lower() or "vcloud" in u.lower()] or quality_map["other"]
-                  if cand_other:
-                      return cand_other[0]
-
-              return None
+          # ---------------------------------------------------------------- all-quality links + zip detection
+          HOST_KEYS = ("hubcloud", "pixeldrain", "gdflix")
+          QUALITY_TOKEN_RE = re.compile(r"\b(480p|720p|1080p|2160p|4k)\b", re.I)
+          QUALITY_SORT = {"480p": 0, "720p": 1, "1080p": 2, "2160p": 3}
+          # videoUrl (primary stream) ka order: 720p -> 1080p -> 2160p -> unknown -> 480p (480p sirf last resort)
+          PRIMARY_RANK = {"720p": 0, "1080p": 1, "2160p": 2, "": 3, "480p": 4}
+          ZIP_WORDS_RE = re.compile(r"\b(?:zip|batch|pack|complete\s*(?:season|series|pack)|all\s*episodes?)\b", re.I)
+          ANCHOR_RE = re.compile(r"<a\b[^>]*?\bhref\s*=\s*['\"]([^'\"]+)['\"][^>]*>([\s\S]*?)</a>", re.I)
+          EP_TOKEN_RE = re.compile(r"(-:\s*Episodes?\s*:?\s*\d+(?:\s*-\s*\d+)?\s*:-|<h[1-6][^>]*>[\s\S]*?</h[1-6]>)", re.I)
+          EP_NUM_RE = re.compile(r"[\W_]*Episodes?\s*[:\-]?\s*(\d{1,3})(?!\d|\s*p\b)(?:\s*-\s*(\d{1,3}))?", re.I)
+          ZIP_EXT_RE = re.compile(r"\.(?:zip|rar|7z|tar|tgz|gz)\b", re.I)
+          VIDEO_EXT_RE = re.compile(r"\.(?:mkv|mp4|avi|m4v|webm|ts|mov)\b", re.I)
+          _FILE_KIND_CACHE = {}
 
 
-          def extract_multi_hop_links(session, post_url: str, post_html: str):
-              """
-              Extracts the primary 720p HubCloud link for a Movie.
-              STRICT REQUIREMENTS:
-              1. Only 720p link (never 480p!).
-              2. Fallback to 1080p ONLY if 720p is not present on the site.
-              3. Strictly exclude 480p links.
-              """
-              tagged_m4u = {"720p": [], "1080p": [], "2160p": [], "other": []}
-              seen = set()
-              for m in re.finditer(r"href=[\x27\"](https?://[^\x27\"<>]*m4ulinks[^\x27\"<>]*)[\x27\"]", post_html, re.I):
-                  link = m.group(1).strip()
-                  if "/drive/admin" in link.lower() or link in seen:
+          def strip_tags(text: str) -> str:
+              return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
+
+
+          def classify_host(url: str) -> str:
+              try:
+                  host = urlparse(url).netloc.lower()
+              except Exception:
+                  return ""
+              if "hubcloud" in host or "vcloud" in host:
+                  return "hubcloud"
+              if "pixeldrain" in host:
+                  return "pixeldrain"
+              if "gdflix" in host:
+                  return "gdflix"
+              return ""
+
+
+          def norm_quality(text: str) -> str:
+              m = QUALITY_TOKEN_RE.search(text or "")
+              if not m:
+                  return ""
+              q = m.group(1).lower()
+              return "2160p" if q == "4k" else q
+
+
+          def make_quality_label(text: str, quality: str):
+              """'1080p HEVC [2.5GB/E]' jaisa label aur size ('2.5GB') banata hai."""
+              size_raw = ""
+              sm = re.search(r"\[([^\]]*?(?:GB|MB)[^\]]*?)\]", text or "", re.I)
+              if sm:
+                  size_raw = sm.group(1).strip()
+              size_m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|MB)", size_raw, re.I)
+              size = f"{size_m.group(1)}{size_m.group(2).upper()}" if size_m else ""
+              codec_m = re.search(r"\b(HEVC|x265|H\.?265|10[\s-]?bit|x264)\b", text or "", re.I)
+              codec = codec_m.group(1).upper() if codec_m else ""
+              parts = [quality or "Default"]
+              if codec:
+                  parts.append(codec)
+              if size_raw:
+                  parts.append(f"[{size_raw}]")
+              return " ".join(parts), size
+
+
+          def pick_primary(entries) -> str:
+              """Primary stream link: 720p -> 1080p -> 2160p -> unknown -> 480p. Har quality me hubcloud > gdflix > pixeldrain."""
+              for e in sorted(entries, key=lambda x: PRIMARY_RANK.get(x.get("quality", ""), 3)):
+                  link = e.get("hubcloud") or e.get("gdflix") or e.get("pixeldrain")
+                  if link:
+                      return link
+              return ""
+
+
+          def format_quality_links(entries):
+              """Firestore ke liye: sirf hubcloud + pixeldrain, quality ke hisaab se sorted."""
+              out = []
+              for e in sorted(entries, key=lambda x: (QUALITY_SORT.get(x.get("quality", ""), 9), x.get("label", ""))):
+                  if not (e.get("hubcloud") or e.get("pixeldrain")):
                       continue
-                  seen.add(link)
-                  start = max(0, m.start() - 600)
-                  pre = post_html[start:m.start()].lower()
-                  if "720p" in pre:
-                      tagged_m4u["720p"].append(link)
-                  elif "1080p" in pre:
-                      tagged_m4u["1080p"].append(link)
-                  elif "2160p" in pre or "4k" in pre:
-                      tagged_m4u["2160p"].append(link)
-                  elif "480p" in pre:
-                      pass  # Strictly skip 480p!
-                  else:
-                      tagged_m4u["other"].append(link)
-
-              # Candidates ordered: 720p first, then 1080p, then 4k, then un-tagged (never 480p!)
-              ordered_m4u = tagged_m4u["720p"] + tagged_m4u["1080p"] + tagged_m4u["2160p"] + tagged_m4u["other"]
-
-              if not ordered_m4u:
-                  soup = BeautifulSoup(post_html, "lxml")
-                  for a in soup.find_all("a", href=True):
-                      href = urljoin(post_url, a["href"].strip())
-                      if any(k in href.lower() for k in ("m4ulinks", "hubcloud", "vcloud", "gdflix")):
-                          if not href.startswith("#") and "/drive/admin" not in href.lower():
-                              parent_text = a.parent.get_text(" ", strip=True).lower() if a.parent else ""
-                              if "480p" not in parent_text:
-                                  ordered_m4u.append(href)
-                                  break
-
-              for chosen_m4u in ordered_m4u:
-                  if "m4ulinks" in chosen_m4u.lower():
-                      try:
-                          r2 = session.get(chosen_m4u, headers={"Referer": post_url}, timeout=15)
-                          if r2.ok:
-                              resolved = extract_stream_from_m4u_page(r2.text)
-                              if resolved:
-                                  return resolved
-                      except Exception as e:
-                          print(f"  [Warn] Hop error on {chosen_m4u}: {e}")
-                  elif any(k in chosen_m4u.lower() for k in ("hubcloud", "vcloud", "gdflix")):
-                      return chosen_m4u
-
-              return None
+                  q = e.get("quality") or "Default"
+                  out.append(
+                      {
+                          "quality": q,
+                          "label": e.get("label") or q,
+                          "size": e.get("size", ""),
+                          "hubcloud": e.get("hubcloud", ""),
+                          "pixeldrain": e.get("pixeldrain", ""),
+                      }
+                  )
+              return out
 
 
-          def extract_all_episodes(session, post_url: str, post_html: str, default_season: int = 1):
-              """
-              Extracts real episodes present on a web series post.
-              STRICT REQUIREMENTS:
-              1. Prioritizes 720p resolution links above all else.
-              2. If 720p is absent, fallbacks to 1080p.
-              3. Strictly rejects 480p resolution.
-              4. STRICT HubCloud priority for every episode (GDFlix only as fallback).
-              """
-              tagged_m4u = {"720p": [], "1080p": [], "other": []}
-              seen = set()
-              for m in re.finditer(r"href=[\x27\"](https?://[^\x27\"<>]*m4ulinks[^\x27\"<>]*)[\x27\"]", post_html, re.I):
-                  link = m.group(1).strip()
-                  if "/drive/admin" in link.lower() or link in seen:
+          def list_available_qualities(entry_lists):
+              found = set()
+              for ents in entry_lists:
+                  for e in ents:
+                      if (e.get("hubcloud") or e.get("pixeldrain")) and e.get("quality"):
+                          found.add(e["quality"])
+              return sorted(found, key=lambda q: QUALITY_SORT.get(q, 9))
+
+
+          def merge_entry(bucket: dict, quality, label, size, links):
+              key = (quality or "", label or "")
+              e = bucket.get(key)
+              if not e:
+                  e = {"quality": quality or "", "label": label or "", "size": size or "", "hubcloud": "", "pixeldrain": "", "gdflix": ""}
+                  bucket[key] = e
+              for k in HOST_KEYS:
+                  if links.get(k) and not e[k]:
+                      e[k] = links[k]
+              return e
+
+
+          def collect_post_buttons(post_html: str, post_url: str):
+              """Post page ke saare download buttons: (url, text, kind=single|batch, quality, label, size, season).
+              'BATCH/ZIP' wale buttons kind='batch' hote hain - inhe episodes ke liye kabhi use nahi karte."""
+              buttons, seen = [], set()
+              last_end = 0
+              last = {"quality": "", "label": "", "size": "", "before": "", "season": 0}
+              for m in ANCHOR_RE.finditer(post_html or ""):
+                  href = urljoin(post_url, m.group(1).strip())
+                  if "/drive/admin" in href.lower():
                       continue
-                  seen.add(link)
-                  start = max(0, m.start() - 600)
-                  pre = post_html[start:m.start()].lower()
-                  if "720p" in pre:
-                      tagged_m4u["720p"].append(link)
-                  elif "1080p" in pre:
-                      tagged_m4u["1080p"].append(link)
-                  elif "480p" in pre:
-                      pass  # Strictly disallow 480p!
-                  else:
-                      tagged_m4u["other"].append(link)
+                  is_m4u = "m4ulinks" in href.lower()
+                  if not (is_m4u or classify_host(href)):
+                      continue
+                  region = strip_tags(post_html[max(last_end, m.start() - 1500):m.start()])
+                  last_end = m.end()
+                  hits = list(QUALITY_TOKEN_RE.finditer(region))
+                  if hits:
+                      pos = hits[-1].start()
+                      quality = norm_quality(hits[-1].group(1))
+                      after = region[pos:pos + 90]
+                      before = region[max(0, pos - 80):pos]
+                      label, size = make_quality_label(after, quality)
+                      seasons = re.findall(r"\bSeason\s*0*(\d{1,2})\b", before + " " + after, re.I)
+                      last = {"quality": quality, "label": label, "size": size, "before": before,
+                              "season": int(seasons[-1]) if seasons else 0}
+                  if href in seen:
+                      continue
+                  seen.add(href)
+                  text = strip_tags(m.group(2))
+                  ctx_zip = bool(ZIP_WORDS_RE.search(last["before"] + " " + last["label"])) and not re.search(r"single", last["before"], re.I)
+                  is_batch = bool(ZIP_WORDS_RE.search(text)) or ctx_zip
+                  buttons.append(
+                      {
+                          "url": href,
+                          "text": text,
+                          "kind": "batch" if is_batch else "single",
+                          "is_m4u": is_m4u,
+                          "quality": last["quality"],
+                          "label": last["label"],
+                          "size": last["size"],
+                          "season": last["season"],
+                      }
+                  )
+              return buttons
 
-              # 720p first, then 1080p fallback, then other
-              links_to_process = tagged_m4u["720p"] if tagged_m4u["720p"] else (tagged_m4u["1080p"] if tagged_m4u["1080p"] else tagged_m4u["other"])
 
-              episodes_by_season_ep = {}
-              for m4u_url in links_to_process:
-                  try:
-                      r = session.get(m4u_url, headers={"Referer": post_url}, timeout=15)
-                      if not r.ok:
-                          continue
-                      html_text = r.text
+          def parse_m4u_page(page_html: str, default_q: str, default_label: str, default_size: str, series_mode: bool):
+              """m4ulinks page parse: har section ke hubcloud / pixeldrain / gdflix links.
+              series_mode me episode markers ('-:Episode: 3:-') ke hisaab se; zip/batch sections ignore."""
+              items, zip_seen = [], False
+              cur_q, cur_label, cur_size = default_q, default_label, default_size
+              cur_eps, cur_range, zip_mode = [], False, False
 
-                      title_m = re.search(r"<title>(.*?)</title>", html_text, re.S | re.I)
-                      t_str = title_m.group(1) if title_m else ""
-                      s_m = re.search(r"\b(?:Season|S)\s*0*(\d{1,2})\b", t_str, re.I)
-                      s_num = int(s_m.group(1)) if s_m else default_season
-
-                      # If m4ulinks has separate quality sections, filter for 720p (or 1080p fallback)
-                      target_html = html_text
-                      quality_blocks = re.split(r"(<h[1-6][^>]*>[\s\S]*?</h[1-6]>)", html_text, flags=re.I)
-                      q_sections = {"720p": [], "1080p": [], "other": []}
-                      curr_q = "other"
-                      for part in quality_blocks:
-                          hm = re.search(r"<h[1-6][^>]*>([\s\S]*?)</h[1-6]>", part, re.I)
-                          if hm:
-                              htxt = re.sub(r"<[^>]+>", "", hm.group(1)).lower()
-                              if "720p" in htxt:
-                                  curr_q = "720p"
-                              elif "1080p" in htxt:
-                                  curr_q = "1080p"
-                              elif "480p" in htxt:
-                                  curr_q = "480p"
-                              else:
-                                  curr_q = "other"
+              for i, part in enumerate(EP_TOKEN_RE.split(page_html or "")):
+                  if not part:
+                      continue
+                  if i % 2 == 1:  # heading ya episode marker
+                      text = strip_tags(part)
+                      em = EP_NUM_RE.match(text)
+                      if em:
+                          start = int(em.group(1))
+                          end = int(em.group(2)) if em.group(2) else start
+                          zip_mode = False
+                          if end < start or end - start > 300:
+                              cur_eps, cur_range = [], False
                           else:
-                              if curr_q in q_sections:
-                                  q_sections[curr_q].append(part)
+                              cur_eps, cur_range = list(range(start, end + 1)), end > start
+                          continue
+                      q = norm_quality(text)
+                      if ZIP_WORDS_RE.search(text):
+                          cur_eps, cur_range, zip_mode, zip_seen = [], False, True, True
+                          continue
+                      if q:
+                          cur_q = q
+                          cur_label, cur_size = make_quality_label(text, q)
+                          cur_eps, cur_range, zip_mode = [], False, False
+                      continue
 
-                      if q_sections["720p"] and any("href" in p for p in q_sections["720p"]):
-                          target_html = "".join(q_sections["720p"])
-                      elif q_sections["1080p"] and any("href" in p for p in q_sections["1080p"]):
-                          target_html = "".join(q_sections["1080p"])
+                  if zip_mode:
+                      continue
+                  links = {"hubcloud": "", "pixeldrain": "", "gdflix": ""}
+                  for am in ANCHOR_RE.finditer(part):
+                      href = am.group(1).strip()
+                      kind = classify_host(href)
+                      if not kind or "/drive/admin" in href.lower():
+                          continue
+                      if ZIP_WORDS_RE.search(strip_tags(am.group(2))):
+                          zip_seen = True
+                          continue
+                      if not links[kind]:
+                          links[kind] = href
+                  if not any(links.values()):
+                      continue
+                  items.append(
+                      {
+                          "quality": cur_q,
+                          "label": cur_label,
+                          "size": cur_size,
+                          "episodes": list(cur_eps) if (series_mode and cur_eps) else None,
+                          "range": bool(series_mode and cur_eps and cur_range),
+                          **links,
+                      }
+                  )
+              return items, zip_seen
 
-                      parts = re.split(
-                          r"(-:Episodes?:\s*\d+(?:\s*-\s*\d+)?:-|<h[1-6][^>]*>\s*(?:-:)?\s*Episodes?\s*[:\-]?\s*\d+(?:\s*-\s*\d+)?\s*(?::-)?\s*</h[1-6]>)",
-                          target_html,
-                          flags=re.I,
-                      )
 
-                      current_episodes = []
-                      for part in parts:
-                          header_match = re.search(r"Episodes?\s*[:\-]?\s*(\d+)(?:\s*-\s*(\d+))?", part, re.I)
-                          if header_match:
-                              start_ep = int(header_match.group(1))
-                              end_ep = int(header_match.group(2)) if header_match.group(2) else start_ep
-                              current_episodes = list(range(start_ep, end_ep + 1))
-                          elif current_episodes:
-                              hlinks = re.findall(
-                                  r"href=[\x27\"](https?://(?:hubcloud|vcloud|gdflix)[^\x27\"<>]+)[\x27\"]",
-                                  part,
-                                  re.I,
-                              )
-                              clean_hlinks = [u for u in hlinks if "/drive/admin" not in u.lower()]
-                              # STRICT HUBCLOUD PRIORITY:
-                              hc_only = [u for u in clean_hlinks if "hubcloud" in u.lower() or "vcloud" in u.lower()]
-                              chosen_link = hc_only[0] if hc_only else (clean_hlinks[0] if clean_hlinks else "")
-                              if chosen_link:
-                                  for ep_n in current_episodes:
-                                      if (s_num, ep_n) not in episodes_by_season_ep:
-                                          episodes_by_season_ep[(s_num, ep_n)] = chosen_link
-                              current_episodes = []
+          def link_file_kind(session, url: str) -> str:
+              """Link ki asli file check: 'zip' (zip/rar/7z) | 'video' | 'unknown' (check nahi ho paya)."""
+              if url in _FILE_KIND_CACHE:
+                  return _FILE_KIND_CACHE[url]
+              kind = "unknown"
+              try:
+                  host_kind = classify_host(url)
+                  name, mime = "", ""
+                  if host_kind == "pixeldrain":
+                      pm = re.match(r"^(https?://[^/]+)/u/([A-Za-z0-9_-]+)", url)
+                      if pm:
+                          r = session.get(f"{pm.group(1)}/api/file/{pm.group(2)}/info", timeout=10)
+                          if r.ok:
+                              j = r.json()
+                              name, mime = str(j.get("name", "")), str(j.get("mime_type", ""))
+                  elif host_kind in ("hubcloud", "gdflix"):
+                      r = session.get(url, timeout=12)
+                      if r.ok:
+                          soup = BeautifulSoup(r.text, "lxml")
+                          cands = []
+                          if soup.title and soup.title.string:
+                              cands.append(soup.title.string)
+                          for el in soup.select(".card-header, h1, h2, h4")[:6]:
+                              cands.append(el.get_text(" ", strip=True))
+                          name = " ".join(cands)
+                          tm = re.search(r"File\s*Type\s*[:\-]?\s*([a-z0-9.+\-]+/[a-z0-9.+\-]+)", soup.get_text(" ", strip=True)[:4000], re.I)
+                          mime = tm.group(1) if tm else ""
+                  mime_l = mime.lower()
+                  if ZIP_EXT_RE.search(name) or re.search(r"zip|rar|7z|x-tar|compressed", mime_l):
+                      kind = "zip"
+                  elif VIDEO_EXT_RE.search(name) or mime_l.startswith("video/"):
+                      kind = "video"
+              except Exception:
+                  pass
+              _FILE_KIND_CACHE[url] = kind
+              return kind
 
-                      if not episodes_by_season_ep:
-                          all_hc = [
-                              u for u in re.findall(r"href=[\x27\"](https?://(?:hubcloud|vcloud|gdflix)[^\x27\"<>]+)[\x27\"]", target_html, re.I)
-                              if "/drive/admin" not in u.lower()
-                          ]
-                          clean_hc = list(dict.fromkeys(all_hc))
-                          hc_only = [u for u in clean_hc if "hubcloud" in u.lower() or "vcloud" in u.lower()]
-                          chosen = hc_only[0] if hc_only else (clean_hc[0] if clean_hc else "")
-                          if chosen:
-                              episodes_by_season_ep[(s_num, 1)] = chosen
+
+          def build_movie_entries(session, post_url: str, post_html: str):
+              """Movie: har quality (480p/720p/1080p/2160p...) ke hubcloud + pixeldrain links. Returns list of entries."""
+              bucket = {}
+              for b in collect_post_buttons(post_html, post_url):
+                  if b["kind"] == "batch":
+                      continue
+                  if b["is_m4u"]:
+                      try:
+                          r = session.get(b["url"], headers={"Referer": post_url}, timeout=15)
+                          if not r.ok:
+                              continue
+                          items, _ = parse_m4u_page(r.text, b["quality"], b["label"], b["size"], False)
+                          for it in items:
+                              merge_entry(bucket, it["quality"], it["label"], it["size"], it)
+                      except Exception as e:
+                          print(f"  [Warn] Hop error on {b['url']}: {e}")
+                  else:
+                      k = classify_host(b["url"])
+                      if k:
+                          merge_entry(bucket, b["quality"], b["label"], b["size"], {k: b["url"]})
+              return [e for e in bucket.values() if any(e[k] for k in HOST_KEYS)]
+
+
+          def build_series_entries(session, post_url: str, post_html: str, default_season: int = 1):
+              """Web series: har episode ke liye saari qualities (hubcloud + pixeldrain).
+              ZIP/BATCH ka koi link kabhi episode me nahi jata. Returns ({(season, ep): [entries]}, reasons)."""
+              buttons = collect_post_buttons(post_html, post_url)
+              singles = [b for b in buttons if b["kind"] == "single"]
+              reasons = []
+              batch_count = len(buttons) - len(singles)
+              if batch_count:
+                  reasons.append(f"{batch_count} BATCH/ZIP button ignore kiye")
+
+              episodes, loose = {}, []
+              for b in singles:
+                  hint_season = b["season"] or default_season
+                  if not b["is_m4u"]:
+                      k = classify_host(b["url"])
+                      if k:
+                          loose.append((hint_season, {"quality": b["quality"], "label": b["label"], "size": b["size"],
+                                                      "hubcloud": "", "pixeldrain": "", "gdflix": "", k: b["url"]}))
+                      continue
+                  try:
+                      r = session.get(b["url"], headers={"Referer": post_url}, timeout=15)
                   except Exception as e:
-                      print(f"  [Warn] Failed fetching m4ulinks {m4u_url}: {e}")
+                      print(f"  [Warn] Failed fetching m4ulinks {b['url']}: {e}")
+                      continue
+                  if not r.ok:
+                      continue
+                  title_m = re.search(r"<title>(.*?)</title>", r.text, re.S | re.I)
+                  s_m = re.search(r"\b(?:Season|S)\s*0*(\d{1,2})\b", title_m.group(1), re.I) if title_m else None
+                  s_num = int(s_m.group(1)) if s_m else hint_season
 
-              return episodes_by_season_ep
+                  items, _ = parse_m4u_page(r.text, b["quality"], b["label"], b["size"], True)
+                  block = {}
+                  for it in items:
+                      if it["episodes"] is None:
+                          loose.append((s_num, it))
+                          continue
+                      if it["range"]:
+                          reasons.append(f"Episodes {it['episodes'][0]}-{it['episodes'][-1]} ek hi link (zip jaisa) skip")
+                          continue
+                      for ep in it["episodes"]:
+                          merge_entry(block.setdefault((s_num, ep), {}), it["quality"], it["label"], it["size"], it)
+
+                  # ek hi link kai episodes par = zip/batch. Hata do.
+                  usage = {}
+                  for key, bucket in block.items():
+                      for e in bucket.values():
+                          for k in HOST_KEYS:
+                              if e[k]:
+                                  usage.setdefault((k, e[k]), set()).add(key)
+                  dup_links = {lk for lk, keys in usage.items() if len(keys) > 1}
+                  if dup_links:
+                      reasons.append(f"{b['label'] or 'quality'}: {len(dup_links)} link kai episodes par same (zip jaisa), hata diye")
+                      for bucket in block.values():
+                          for e in bucket.values():
+                              for k in HOST_KEYS:
+                                  if e[k] and (k, e[k]) in dup_links:
+                                      e[k] = ""
+                  clean = {}
+                  for key, bucket in block.items():
+                      ents = [e for e in bucket.values() if any(e[k] for k in HOST_KEYS)]
+                      if ents:
+                          clean[key] = ents
+                  if not clean:
+                      continue
+
+                  # pehle episode ki asli file check: zip/rar nikli to ye quality skip
+                  first_key = sorted(clean)[0]
+                  probe = pick_primary(clean[first_key])
+                  if probe and link_file_kind(session, probe) == "zip":
+                      reasons.append(f"{b['label'] or 'quality'}: link zip/rar file nikli, skip")
+                      continue
+
+                  for key, ents in clean.items():
+                      bucket = episodes.setdefault(key, {})
+                      for e in ents:
+                          merge_entry(bucket, e["quality"], e["label"], e["size"], e)
+
+              # episode markers wale links nahi mile: sirf tab Episode 1 banao jab file pakka video ho (zip nahi)
+              if not episodes:
+                  for s_num, it in loose:
+                      link = pick_primary([it])
+                      if link and link_file_kind(session, link) == "video":
+                          merge_entry(episodes.setdefault((s_num, 1), {}), it["quality"], it["label"], it["size"], it)
+
+              final = {key: list(bucket.values()) for key, bucket in episodes.items() if bucket}
+              return final, reasons
 
 
-          def sync_and_clean_series_episodes(titles_ref, doc_id: str, series_title: str, poster: str, episodes_by_season_ep: dict):
+          def resolve_links(session, post_url: str, post_html: str, content_type: str, default_season: int):
+              """Movie/series ke liye final links. ok=False ho to publish nahi karna (zip=True: zip/batch wajah)."""
+              if content_type == "series":
+                  episodes, reasons = build_series_entries(session, post_url, post_html, default_season)
+                  if not episodes:
+                      return {"ok": False, "zip": bool(reasons), "reasons": reasons}
+                  keys = sorted(episodes)
+                  return {
+                      "ok": True,
+                      "zip": False,
+                      "reasons": reasons,
+                      "episodes": episodes,
+                      "stream": pick_primary(episodes[keys[0]]),
+                      "max_season": max(s for (s, _) in keys),
+                      "available": list_available_qualities(episodes.values()),
+                      "quality_links": [],
+                  }
+              entries = build_movie_entries(session, post_url, post_html)
+              stream = pick_primary(entries)
+              if not stream:
+                  return {"ok": False, "zip": False, "reasons": []}
+              return {
+                  "ok": True,
+                  "zip": False,
+                  "reasons": [],
+                  "episodes": {},
+                  "stream": stream,
+                  "max_season": max(1, default_season),
+                  "available": list_available_qualities([entries]),
+                  "quality_links": format_quality_links(entries),
+              }
+
+
+          # ---------------------------------------------------------------- cast / director / writer (TMDB)
+          TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+          TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w185"
+          WRITER_JOBS = {"Writer", "Screenplay", "Story", "Teleplay", "Novel", "Author", "Characters", "Creator"}
+
+
+          def tmdb_request(path: str, params=None):
+              if not TMDB_API_KEY:
+                  return None
+              headers = {"Accept": "application/json"}
+              query = dict(params or {})
+              if TMDB_API_KEY.startswith("eyJ"):
+                  headers["Authorization"] = "Bearer " + TMDB_API_KEY
+              else:
+                  query["api_key"] = TMDB_API_KEY
+              for attempt in range(3):
+                  try:
+                      r = requests.get("https://api.themoviedb.org/3" + path, params=query, headers=headers, timeout=15)
+                  except Exception as e:
+                      print(f"  [TMDB][Warn] request failed: {e}")
+                      time.sleep(1)
+                      continue
+                  if r.status_code == 429:
+                      time.sleep(2 + attempt * 2)
+                      continue
+                  if r.status_code == 401:
+                      print("  [TMDB][Warn] API key galat hai (401). Secret TMDB_API_KEY check karo.")
+                      return None
+                  if not r.ok:
+                      print(f"  [TMDB][Warn] HTTP {r.status_code} on {path}")
+                      return None
+                  try:
+                      return r.json()
+                  except Exception:
+                      return None
+              return None
+
+
+          def _simple_norm(text: str) -> str:
+              return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+          def _tmdb_pick_best(results, query: str, kind: str, year: int):
+              want = _simple_norm(query)
+              best, best_score = None, 0.0
+              for r in (results or [])[:10]:
+                  names = [r.get("title"), r.get("name"), r.get("original_title"), r.get("original_name")]
+                  score = max((difflib.SequenceMatcher(None, want, _simple_norm(n)).ratio() for n in names if n), default=0.0)
+                  if kind == "movie" and year:
+                      date = (r.get("release_date") or "")[:4]
+                      if date.isdigit() and abs(int(date) - int(year)) <= 1:
+                          score += 0.08
+                  if score > best_score:
+                      best, best_score = r, score
+              return best if best_score >= 0.82 else None
+
+
+          def _tmdb_person(p: dict, character: str = ""):
+              path = p.get("profile_path") or ""
+              d = {"name": (p.get("name") or "").strip(), "photo": (TMDB_IMG_BASE + path) if path else ""}
+              if character is not None and character != "":
+                  d["character"] = character
+              return d
+
+
+          def _tmdb_crew(crew, wanted: set, tv: bool, limit: int):
+              pool = list(crew or [])
+              if tv:
+                  pool.sort(key=lambda p: -(p.get("total_episode_count") or 0))
+              picked, seen = [], set()
+              for p in pool:
+                  jobs = [j.get("job") for j in (p.get("jobs") or [])] if tv else [p.get("job")]
+                  if not any(j in wanted for j in jobs):
+                      continue
+                  pid = p.get("id") or p.get("name")
+                  if pid in seen:
+                      continue
+                  seen.add(pid)
+                  picked.append(p)
+                  if len(picked) >= limit:
+                      break
+              return picked
+
+
+          def fetch_tmdb_credits(title: str, year: int, content_type: str):
+              """TMDB se cast/director/writer + photos. Returns dict (fields) | {} (TMDB par nahi mila) | None (key nahi / API error)."""
+              if not TMDB_API_KEY:
+                  return None
+              kind = "tv" if content_type == "series" else "movie"
+              queries = [title]
+              base = re.sub(r"[:\-–].*$", "", title).strip()
+              if base and base != title and len(base) >= 3:
+                  queries.append(base)
+
+              best = None
+              for q in queries:
+                  params = {"query": q, "include_adult": "false", "language": "en-US"}
+                  if kind == "movie" and year:
+                      params["year"] = year
+                  data = tmdb_request(f"/search/{kind}", params)
+                  if data is None:
+                      return None
+                  results = data.get("results") or []
+                  if not results and kind == "movie" and year:
+                      params.pop("year", None)
+                      data = tmdb_request(f"/search/{kind}", params)
+                      if data is None:
+                          return None
+                      results = data.get("results") or []
+                  best = _tmdb_pick_best(results, q, kind, year)
+                  if best:
+                      break
+              if not best:
+                  return {}
+
+              append = "aggregate_credits" if kind == "tv" else "credits"
+              details = tmdb_request(f"/{kind}/{best['id']}", {"append_to_response": append, "language": "en-US"})
+              if details is None:
+                  return None
+              cred = details.get(append) or {}
+              tv = kind == "tv"
+
+              cast_details = []
+              for p in (cred.get("cast") or [])[:12]:
+                  if tv:
+                      roles = sorted(p.get("roles") or [], key=lambda r: -(r.get("episode_count") or 0))
+                      character = (roles[0].get("character") if roles else "") or ""
+                  else:
+                      character = p.get("character") or ""
+                  person = _tmdb_person(p, character)
+                  if person["name"]:
+                      cast_details.append(person)
+
+              directors = [_tmdb_person(p) for p in _tmdb_crew(cred.get("crew"), {"Director"}, tv, 3)]
+              writer_people = _tmdb_crew(cred.get("crew"), WRITER_JOBS, tv, 4)
+              writers = [_tmdb_person(p) for p in writer_people]
+              if tv:
+                  seen_names = {w["name"] for w in writers}
+                  for p in (details.get("created_by") or []):
+                      person = _tmdb_person(p)
+                      if person["name"] and person["name"] not in seen_names:
+                          writers.insert(0, person)
+                          seen_names.add(person["name"])
+                  writers = writers[:4]
+
+              fields = {"tmdbId": best["id"]}
+              if cast_details:
+                  fields["cast"] = [c["name"] for c in cast_details]
+                  fields["castDetails"] = cast_details
+              directors = [d for d in directors if d["name"]]
+              if directors:
+                  fields["director"] = ", ".join(d["name"] for d in directors)
+                  fields["directorDetails"] = directors
+              writers = [w for w in writers if w["name"]]
+              if writers:
+                  fields["writer"] = ", ".join(w["name"] for w in writers)
+                  fields["writerDetails"] = writers
+              return fields if len(fields) > 1 else {}
+
+
+          def sync_and_clean_series_episodes(titles_ref, doc_id: str, series_title: str, poster: str, episodes_entries: dict, allow_delete: bool = True):
+              """Har episode ka primary stream (videoUrl/streamUrl) + saari qualities (qualityLinks) save karta hai."""
               episodes_col = titles_ref.document(doc_id).collection("episodes")
 
               valid_ep_doc_ids = set()
-              for (s_num, ep_num), link in episodes_by_season_ep.items():
+              for (s_num, ep_num), entries in sorted(episodes_entries.items()):
+                  link = pick_primary(entries)
+                  if not link:
+                      continue
                   ep_doc_id = f"s{s_num}_ep{ep_num}"
                   valid_ep_doc_ids.add(ep_doc_id)
                   episodes_col.document(ep_doc_id).set(
@@ -569,6 +900,7 @@ jobs:
                           "duration": "45m",
                           "videoUrl": link,
                           "streamUrl": link,
+                          "qualityLinks": format_quality_links(entries),
                           "isPublished": True,
                           "createdAt": firestore.SERVER_TIMESTAMP,
                           "updatedAt": firestore.SERVER_TIMESTAMP,
@@ -581,17 +913,20 @@ jobs:
                       "episodesCount": len(valid_ep_doc_ids),
                       "updatedAt": firestore.SERVER_TIMESTAMP,
                   })
-              except Exception as e:
+              except Exception:
                   pass
 
               removed_count = 0
-              try:
-                  for old_ep in episodes_col.stream():
-                      if old_ep.id not in valid_ep_doc_ids:
-                          old_ep.reference.delete()
-                          removed_count += 1
-              except Exception as e:
-                  print(f"  [Warn] Failed checking old episodes for {doc_id}: {e}")
+              if allow_delete:
+                  try:
+                      for old_ep in episodes_col.stream():
+                          if old_ep.id not in valid_ep_doc_ids:
+                              old_ep.reference.delete()
+                              removed_count += 1
+                  except Exception as e:
+                      print(f"  [Warn] Failed checking old episodes for {doc_id}: {e}")
+              else:
+                  print(f"  [Safe] Naye episodes purane se kam mile - purane episodes delete nahi kiye ({doc_id}).")
 
               return len(valid_ep_doc_ids), removed_count
 
@@ -728,7 +1063,7 @@ jobs:
                   if not has_gdflix:
                       continue
 
-                  print(f"\n[Fixing GDFlix Series] '{raw_title}' ({doc_id}) -> Fetching 720p HubCloud from {base_url}...")
+                  print(f"\n[Fixing GDFlix Series] '{raw_title}' ({doc_id}) -> Fetching HubCloud from {base_url}...")
 
                   post_url, post_html, found_title = search_real_post(session, base_url, raw_title, require_series=True)
                   if not post_url or not post_html:
@@ -739,38 +1074,90 @@ jobs:
                       print(f"  [Skip] Could not find post on {base_url} for '{raw_title}'")
                       continue
 
-                  episodes_map = extract_all_episodes(session, post_url, post_html)
-                  if not episodes_map:
-                      print(f"  [Skip] No valid 720p HubCloud episodes found for '{raw_title}'")
+                  episodes_entries, reasons = build_series_entries(session, post_url, post_html)
+                  if not episodes_entries:
+                      print(f"  [Skip] No valid HubCloud episodes found for '{raw_title}' {reasons}")
                       continue
 
-                  hc_eps = {k: u for (k, u) in episodes_map.items() if "gdflix" not in u.lower()}
+                  hc_eps = {}
+                  for key, ents in episodes_entries.items():
+                      primary = pick_primary(ents)
+                      if primary and "gdflix" not in primary.lower():
+                          hc_eps[key] = ents
                   if not hc_eps:
                       print(f"  [Skip] Extracted links still had GDFlix for '{raw_title}'")
                       continue
 
                   poster = str(d.get("poster", "") or "drawable://img_hero_nebula")
                   sorted_keys = sorted(hc_eps.keys())
-                  first_ep_link = hc_eps[sorted_keys[0]]
+                  first_ep_link = pick_primary(hc_eps[sorted_keys[0]])
 
-                  ep_count, _ = sync_and_clean_series_episodes(
-                      titles_ref, doc_id, raw_title, poster, hc_eps
-                  )
+                  ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, raw_title, poster, hc_eps)
 
                   s_doc.reference.update({
                       "videoUrl": first_ep_link,
                       "trailerUrl": first_ep_link,
                       "episodesCount": ep_count,
+                      "availableQualities": list_available_qualities(hc_eps.values()),
+                      "linksVersion": 2,
                       "updatedAt": firestore.SERVER_TIMESTAMP,
                   })
 
                   fixed_series_count += 1
                   total_episodes_fixed += ep_count
-                  print(f"  [SUCCESS] All {ep_count} episodes of '{raw_title}' successfully replaced with 720p HubCloud!")
+                  print(f"  [SUCCESS] All {ep_count} episodes of '{raw_title}' replaced with HubCloud (all qualities)!")
 
               print("=" * 65)
               print(f"[GDFlix Auto-Fixer] Completed! Fixed {fixed_series_count} Series ({total_episodes_fixed} episodes updated to HubCloud).")
               print("=" * 65)
+
+
+          def compose_payload(*, author, content_type, clean_title, raw_title, synopsis, poster, genres, rating, language,
+                              year, result, credits, is_featured, is_trending, is_new_doc):
+              stream_link = result["stream"]
+              max_season = result["max_season"]
+              data = {
+                  "authorId": author,
+                  "type": content_type,
+                  "title": clean_title[:200],
+                  "rawTitle": raw_title[:300],
+                  "description": (synopsis or f"Watch and download {clean_title} ({year}) in {language}.")[:2000],
+                  "poster": poster,
+                  "backdrop": poster,
+                  "genres": genres,
+                  "language": language[:50],
+                  "year": year,
+                  "rating": rating,
+                  "ageRating": "U/A 16+",
+                  "duration": "2h 15m" if content_type == "movie" else f"Season {max_season}",
+                  "trailerUrl": (stream_link or "")[:500],
+                  "videoUrl": (stream_link or "")[:500],
+                  "subtitles": ["English", "Hindi"],
+                  "audioTracks": ["Hindi", "English"],
+                  "isFeatured": is_featured,
+                  "isTrending": is_trending,
+                  "isNewRelease": (year >= 2025),
+                  "isUpcoming": False,
+                  "isPublished": True,
+                  "seasonCount": max(1, max_season),
+                  "episodesCount": len(result["episodes"]) if content_type == "series" else 0,
+                  "availableQualities": result["available"],
+                  "linksVersion": 2,
+                  "updatedAt": firestore.SERVER_TIMESTAMP,
+              }
+              if content_type == "movie":
+                  data["qualityLinks"] = result["quality_links"]
+
+              if credits:
+                  data.update(credits)
+              if TMDB_API_KEY and credits is not None:
+                  data["castChecked"] = True  # TMDB check ho chuka (mila ya nahi mila) - dobara na kare
+              if is_new_doc:
+                  data.setdefault("cast", ["Featured Cast"])
+                  data.setdefault("director", "Original Release")
+                  data["createdAt"] = firestore.SERVER_TIMESTAMP
+                  data["viewsCount"] = 0
+              return data
 
 
           def process_single_target(titles_ref, session, base_url: str, target_name: str):
@@ -791,69 +1178,42 @@ jobs:
               soup = BeautifulSoup(post_html, "lxml")
               poster = extract_poster_from_html(post_html) or "drawable://img_hero_nebula"
               og_desc = soup.find("meta", property="og:description")
-              synopsis = og_desc["content"].strip() if og_desc and og_desc.get("content") else f"Watch and download {clean_title} ({year}) in {language}."
-
+              synopsis = og_desc["content"].strip() if og_desc and og_desc.get("content") else ""
               genres, rating = extract_genres_and_rating(post_html, clean_title)
 
-              episodes_map = {}
-              if content_type == "series":
-                  print(f"Extracting episodes for series '{clean_title}'...")
-                  episodes_map = extract_all_episodes(session, post_url, post_html, default_season)
-
-              if content_type == "series" and episodes_map:
-                  sorted_keys = sorted(episodes_map.keys())
-                  stream_link = episodes_map[sorted_keys[0]]
-                  max_season = max(s for (s, _) in sorted_keys)
-              else:
-                  stream_link = extract_multi_hop_links(session, post_url, post_html)
-                  max_season = max(1, default_season)
-                  if content_type == "series" and stream_link:
-                      episodes_map = {(max_season, 1): stream_link}
-
-              if not stream_link and not episodes_map:
-                  print(f"ERROR: No valid streaming links found for '{clean_title}'!")
+              result = resolve_links(session, post_url, post_html, content_type, default_season)
+              for why in result.get("reasons", []):
+                  print(f"  [Info] {why}")
+              if not result["ok"]:
+                  if result.get("zip"):
+                      print(f"ERROR: '{clean_title}' sirf ZIP/BATCH me mili (alag episodes nahi) - add nahi ki.")
+                  else:
+                      print(f"ERROR: No valid streaming links found for '{clean_title}'!")
                   sys.exit(1)
 
-              payload = {
-                  "authorId": "admin_targeted_action",
-                  "type": content_type,
-                  "title": clean_title[:200],
-                  "rawTitle": found_title[:300],
-                  "description": synopsis[:2000],
-                  "poster": poster[:500],
-                  "backdrop": poster[:500],
-                  "genres": genres,
-                  "cast": ["Featured Cast"],
-                  "director": "Original Release",
-                  "language": language[:50],
-                  "year": year,
-                  "rating": rating,
-                  "ageRating": "U/A 16+",
-                  "duration": "2h 15m" if content_type == "movie" else f"Season {max_season}",
-                  "trailerUrl": (stream_link or "")[:500],
-                  "videoUrl": (stream_link or "")[:500],
-                  "subtitles": ["English", "Hindi"],
-                  "audioTracks": ["Hindi", "English"],
-                  "isFeatured": True,
-                  "isTrending": True,
-                  "isNewRelease": (year >= 2025),
-                  "isUpcoming": False,
-                  "isPublished": True,
-                  "viewsCount": 0,
-                  "seasonCount": max(1, max_season),
-                  "episodesCount": len(episodes_map) if content_type == "series" else 0,
-                  "updatedAt": firestore.SERVER_TIMESTAMP,
-              }
+              credits = fetch_tmdb_credits(clean_title, year, content_type)
+              if credits:
+                  print(f"  [TMDB] cast {len(credits.get('castDetails', []))}, director '{credits.get('director', '-')}', writer '{credits.get('writer', '-')}'")
+              elif not TMDB_API_KEY:
+                  print("  [TMDB][Warn] TMDB_API_KEY secret set nahi hai - cast/director/writer add nahi hoga.")
 
+              try:
+                  is_new_doc = not titles_ref.document(doc_id).get().exists
+              except Exception:
+                  is_new_doc = True
+
+              payload = compose_payload(
+                  author="admin_targeted_action", content_type=content_type, clean_title=clean_title, raw_title=found_title,
+                  synopsis=synopsis, poster=poster[:500], genres=genres, rating=rating, language=language, year=year,
+                  result=result, credits=credits, is_featured=True, is_trending=True, is_new_doc=is_new_doc,
+              )
               titles_ref.document(doc_id).set(payload, merge=True)
 
-              if content_type == "series" and episodes_map:
-                  ep_count, _ = sync_and_clean_series_episodes(
-                      titles_ref, doc_id, clean_title, poster, episodes_map
-                  )
-                  print(f"SUCCESS! Published Series '{clean_title}' with {ep_count} real episodes! (Doc ID: {doc_id})")
+              if content_type == "series":
+                  ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, clean_title, poster, result["episodes"])
+                  print(f"SUCCESS! Published Series '{clean_title}' with {ep_count} real episodes! Qualities: {result['available']} (Doc ID: {doc_id})")
               else:
-                  print(f"SUCCESS! Published Movie '{clean_title}' ({year}) with stream! (Doc ID: {doc_id})")
+                  print(f"SUCCESS! Published Movie '{clean_title}' ({year}) with {len(result['quality_links'])} quality links! (Doc ID: {doc_id})")
 
               print("[Targeted Mode] Finished successfully. Minimal quota used.")
 
@@ -940,6 +1300,9 @@ jobs:
               session = create_http_session()
               titles_ref = db.collection("titles")
 
+              if not TMDB_API_KEY:
+                  print("[TMDB][Warn] TMDB_API_KEY secret set nahi hai - cast/director/writer (photos ke saath) add nahi honge.")
+
               if TARGET_TITLE:
                   process_single_target(titles_ref, session, DEFAULT_SITE_URL, TARGET_TITLE)
                   return
@@ -964,6 +1327,7 @@ jobs:
               published_movies = 0
               published_series = 0
               skipped_count = 0
+              skipped_zip = 0
 
               for idx, post in enumerate(posts):
                   clean_title, year, language, content_type, default_season = clean_movie_title_and_year(post["raw_title"])
@@ -976,96 +1340,69 @@ jobs:
                       print(f"[Warn] Firestore get failed for {doc_id}: {e}")
                       doc_snap = None
 
-                  if doc_snap and doc_snap.exists:
+                  doc_exists = bool(doc_snap and doc_snap.exists)
+                  stored_ep_count = 0
+                  if doc_exists:
                       d = doc_snap.to_dict() or {}
                       video_url = str(d.get("videoUrl", "")).strip()
                       stored_raw_title = str(d.get("rawTitle", "")).strip()
                       stored_ep_count = int(d.get("episodesCount", 0) or 0)
+                      # purane docs (qualityLinks / cast se pehle ke) ek baar upgrade honge
+                      needs_links = int(d.get("linksVersion", 0) or 0) < 2
+                      needs_cast = bool(TMDB_API_KEY) and not d.get("castChecked")
 
-                      if content_type == "movie" and video_url and len(video_url) > 10:
-                          print(f"  [Already Synced Movie] '{clean_title}' ({year}) exists with stream link. Skipping.")
+                      if content_type == "movie" and video_url and len(video_url) > 10 and not needs_links and not needs_cast:
+                          print(f"  [Already Synced Movie] '{clean_title}' ({year}) exists with all qualities. Skipping.")
                           skipped_count += 1
                           continue
 
-                      if content_type == "series" and stored_raw_title == post["raw_title"].strip() and stored_ep_count > 0:
+                      if (content_type == "series" and stored_raw_title == post["raw_title"].strip()
+                              and stored_ep_count > 0 and not needs_links and not needs_cast):
                           print(f"  [Already Synced Series] '{clean_title}' has all {stored_ep_count} episodes. Skipping.")
                           skipped_count += 1
                           continue
 
                   genres, rating = extract_genres_and_rating(post["html"], clean_title)
 
-                  episodes_map = {}
-                  if content_type == "series":
-                      episodes_map = extract_all_episodes(session, post["url"], post["html"], default_season)
-
-                  if content_type == "series" and episodes_map:
-                      sorted_keys = sorted(episodes_map.keys())
-                      stream_link = episodes_map[sorted_keys[0]]
-                      max_season = max(s for (s, _) in sorted_keys)
-                  else:
-                      stream_link = extract_multi_hop_links(session, post["url"], post["html"])
-                      max_season = max(1, default_season)
-                      if content_type == "series" and stream_link:
-                          episodes_map = {(max_season, 1): stream_link}
-
-                  if not stream_link and not episodes_map:
-                      print(f"Skipping '{clean_title}' - no stream links found.")
+                  result = resolve_links(session, post["url"], post["html"], content_type, default_season)
+                  for why in result.get("reasons", []):
+                      print(f"  [Info] '{clean_title}': {why}")
+                  if not result["ok"]:
+                      if result.get("zip"):
+                          print(f"[Skip-ZIP] '{clean_title}' sirf ZIP/BATCH me hai (alag episodes nahi) - add nahi ki.")
+                          skipped_zip += 1
+                      else:
+                          print(f"Skipping '{clean_title}' - no stream links found.")
                       continue
 
+                  credits = fetch_tmdb_credits(clean_title, year, content_type)
+
                   poster = (post["poster"] or "drawable://img_hero_nebula")[:500]
-                  is_trending = (idx < 12)
-                  is_featured = (idx < 4)
-                  is_new_release = (year >= 2025)
-
-                  data = {
-                      "authorId": "github_automation",
-                      "type": content_type,
-                      "title": clean_title[:200],
-                      "rawTitle": post["raw_title"][:300],
-                      "description": (post["synopsis"] or f"Watch and download {clean_title} ({year}) in {language}.")[:2000],
-                      "poster": poster,
-                      "backdrop": poster,
-                      "genres": genres,
-                      "cast": ["Featured Cast"],
-                      "director": "Original Release",
-                      "language": language[:50],
-                      "year": year,
-                      "rating": rating,
-                      "ageRating": "U/A 16+",
-                      "duration": "2h 15m" if content_type == "movie" else f"Season {max_season}",
-                      "trailerUrl": (stream_link or "")[:500],
-                      "videoUrl": (stream_link or "")[:500],
-                      "subtitles": ["English", "Hindi"],
-                      "audioTracks": ["Hindi", "English"],
-                      "isFeatured": is_featured,
-                      "isTrending": is_trending,
-                      "isNewRelease": is_new_release,
-                      "isUpcoming": False,
-                      "isPublished": True,
-                      "viewsCount": 0,
-                      "seasonCount": max(1, max_season),
-                      "episodesCount": len(episodes_map) if content_type == "series" else 0,
-                      "updatedAt": firestore.SERVER_TIMESTAMP,
-                  }
-
-                  if not doc_snap or not doc_snap.exists:
-                      data["createdAt"] = firestore.SERVER_TIMESTAMP
-
+                  data = compose_payload(
+                      author="github_automation", content_type=content_type, clean_title=clean_title,
+                      raw_title=post["raw_title"], synopsis=post["synopsis"], poster=poster, genres=genres,
+                      rating=rating, language=language, year=year, result=result, credits=credits,
+                      is_featured=(idx < 4), is_trending=(idx < 12), is_new_doc=not doc_exists,
+                  )
                   titles_ref.document(doc_id).set(data, merge=True)
 
-                  if content_type == "series" and episodes_map:
+                  cast_note = f"cast {len(credits.get('castDetails', []))}" if credits else "cast -"
+                  if content_type == "series":
+                      # naye episodes purane se kam mile to purane delete nahi karte (safety)
+                      allow_delete = (not doc_exists) or len(result["episodes"]) >= stored_ep_count
                       ep_count, _ = sync_and_clean_series_episodes(
-                          titles_ref, doc_id, clean_title, poster, episodes_map
+                          titles_ref, doc_id, clean_title, poster, result["episodes"], allow_delete=allow_delete
                       )
                       published_series += 1
-                      print(f"Synced Series '{clean_title}' with {ep_count} real episodes! | Rating: {rating}")
+                      print(f"Synced Series '{clean_title}' with {ep_count} real episodes! Qualities: {result['available']} | {cast_note} | Rating: {rating}")
                   else:
                       published_movies += 1
-                      print(f"Synced Movie '{clean_title}' ({year}) | Rating: {rating}")
+                      print(f"Synced Movie '{clean_title}' ({year}) | {len(result['quality_links'])} qualities {result['available']} | {cast_note} | Rating: {rating}")
 
               print("=" * 65)
               print(
-                  f"Run Complete: Published {published_movies} Movies, {published_series} Series. Skipped {skipped_count} existing."
+                  f"Run Complete: Published {published_movies} Movies, {published_series} Series. "
+                  f"Skipped {skipped_count} existing, {skipped_zip} zip-only series."
               )
               print("=" * 65)
 
