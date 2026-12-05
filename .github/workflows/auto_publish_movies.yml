@@ -371,7 +371,7 @@ jobs:
                   size_raw = sm.group(1).strip()
               size_m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|MB)", size_raw, re.I)
               size = f"{size_m.group(1)}{size_m.group(2).upper()}" if size_m else ""
-              codec_m = re.search(r"\b(HEVC|x265|H\.?265|10[\s-]?bit|x264)\b", text or "", re.I)
+              codec_m = re.search(r"\b(HEVC|x265|H\.?265|10[\s-]?bit|x264|HQ)\b", text or "", re.I)
               codec = codec_m.group(1).upper() if codec_m else ""
               parts = [quality or "Default"]
               if codec:
@@ -1150,7 +1150,7 @@ jobs:
                   "seasonCount": max(1, max_season),
                   "episodesCount": len(result["episodes"]) if content_type == "series" else 0,
                   "availableQualities": result["available"],
-                  "linksVersion": 2,
+                  "linksVersion": 3 if content_type == "movie" else 2,
                   "updatedAt": firestore.SERVER_TIMESTAMP,
               }
               if content_type == "movie":
@@ -1356,7 +1356,7 @@ jobs:
                       stored_raw_title = str(d.get("rawTitle", "")).strip()
                       stored_ep_count = int(d.get("episodesCount", 0) or 0)
                       # purane docs (qualityLinks / cast se pehle ke) ek baar upgrade honge
-                      needs_links = int(d.get("linksVersion", 0) or 0) < 2
+                      needs_links = int(d.get("linksVersion", 0) or 0) < (3 if content_type == "movie" else 2)
                       needs_cast = bool(TMDB_API_KEY) and not d.get("castChecked")
 
                       if content_type == "movie" and video_url and len(video_url) > 10 and not needs_links and not needs_cast:
