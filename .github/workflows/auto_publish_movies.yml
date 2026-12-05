@@ -577,9 +577,17 @@ jobs:
           def build_movie_entries(session, post_url: str, post_html: str):
               """Movie: har quality (480p/720p/1080p/2160p...) ke hubcloud + pixeldrain links. Returns list of entries."""
               bucket = {}
+              seen_1080 = False
               for b in collect_post_buttons(post_html, post_url):
                   if b["kind"] == "batch":
                       continue
+                  # RULE (sirf movies, sirf 1080p): page par kitne bhi 1080p buttons hon (2.1GB, HQ 6GB ...),
+                  # sirf sabse PEHLA 1080p button lena hai, baaki 1080p buttons ignore.
+                  if b["quality"] == "1080p":
+                      if seen_1080:
+                          print(f"  [1080p-Rule] extra 1080p button ignore kiya: {b['label']}")
+                          continue
+                      seen_1080 = True
                   if b["is_m4u"]:
                       try:
                           r = session.get(b["url"], headers={"Referer": post_url}, timeout=15)
