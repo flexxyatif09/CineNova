@@ -1121,7 +1121,7 @@ jobs:
 
 
           def compose_payload(*, author, content_type, clean_title, raw_title, synopsis, poster, genres, rating, language,
-                              year, result, credits, is_featured, is_trending, is_new_doc):
+                              year, result, credits, is_featured, is_trending, is_new_doc, quiet_update=False):
               stream_link = result["stream"]
               max_season = result["max_season"]
               data = {
@@ -1150,7 +1150,7 @@ jobs:
                   "seasonCount": max(1, max_season),
                   "episodesCount": len(result["episodes"]) if content_type == "series" else 0,
                   "availableQualities": result["available"],
-                  "linksVersion": 3 if content_type == "movie" else 2,
+                  "linksVersion": 2,
                   "updatedAt": firestore.SERVER_TIMESTAMP,
               }
               if content_type == "movie":
@@ -1165,6 +1165,10 @@ jobs:
                   data.setdefault("director", "Original Release")
                   data["createdAt"] = firestore.SERVER_TIMESTAMP
                   data["viewsCount"] = 0
+              elif quiet_update:
+                  # pehle se added title: sirf links/cast update, "new release/trending/featured" me na aaye
+                  for k in ("isFeatured", "isTrending", "isNewRelease", "updatedAt"):
+                      data.pop(k, None)
               return data
 
 
@@ -1214,6 +1218,7 @@ jobs:
                   author="admin_targeted_action", content_type=content_type, clean_title=clean_title, raw_title=found_title,
                   synopsis=synopsis, poster=poster[:500], genres=genres, rating=rating, language=language, year=year,
                   result=result, credits=credits, is_featured=True, is_trending=True, is_new_doc=is_new_doc,
+                  quiet_update=not is_new_doc,
               )
               titles_ref.document(doc_id).set(payload, merge=True)
 
@@ -1355,17 +1360,14 @@ jobs:
                       video_url = str(d.get("videoUrl", "")).strip()
                       stored_raw_title = str(d.get("rawTitle", "")).strip()
                       stored_ep_count = int(d.get("episodesCount", 0) or 0)
-                      # purane docs (qualityLinks / cast se pehle ke) ek baar upgrade honge
-                      needs_links = int(d.get("linksVersion", 0) or 0) < (3 if content_type == "movie" else 2)
-                      needs_cast = bool(TMDB_API_KEY) and not d.get("castChecked")
-
-                      if content_type == "movie" and video_url and len(video_url) > 10 and not needs_links and not needs_cast:
-                          print(f"  [Already Synced Movie] '{clean_title}' ({year}) exists with all qualities. Skipping.")
+                      # jo title database me pehle se hai use dobara process nahi karte (warna wo "new release" me aa jati hai)
+                      if content_type == "movie" and video_url and len(video_url) > 10:
+                          print(f"  [Already Synced Movie] '{clean_title}' ({year}) already exists. Skipping.")
                           skipped_count += 1
                           continue
 
                       if (content_type == "series" and stored_raw_title == post["raw_title"].strip()
-                              and stored_ep_count > 0 and not needs_links and not needs_cast):
+                              and stored_ep_count > 0):
                           print(f"  [Already Synced Series] '{clean_title}' has all {stored_ep_count} episodes. Skipping.")
                           skipped_count += 1
                           continue
