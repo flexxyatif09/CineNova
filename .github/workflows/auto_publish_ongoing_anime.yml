@@ -24,10 +24,27 @@ env:
   #  * Season na likho to uska SABSE NAYA season check hota hai
   # ==================================================================
   ONGOING_ANIME: |
-    # Example (neeche ke # hata ke apne naam likho):
-    # Overgeared
-    # Dr. Stone | 4
-    # The Eminence in Shadow | 3
+    # Example: Naam | 3  (specific season) ya seedha post URL. Season na likho to sabse naya season.
+    PSYREN
+    Black Clover 171-183 Episodes
+    Firefly Wedding
+    Even Though I’m a Super Timid Noble Girl, I Accepted the Bet from My Cunning Fiancé
+    Love Unseen Beneath the Clear Night Sky
+    Ranma1/2
+    The Detective Is Already Dead
+    The Ramparts of Ice
+    The Apothecary Diaries
+    The Exiled Heavy Knight Knows How to Game the System
+    The Iceblade Sorcerer Shall Rule the World
+    Devils' Crest
+    Tokyo Revengers
+    The Seven Knights of the Marronnier Kingdom
+    A Wild Last Boss Appeared!
+    Blue Box
+    Aoashi
+    As a Reincarnated Aristocrat, I’ll Use My Appraisal Skill
+    Overgeared
+    The Laid-Off Cheat-Granting Mage Enjoys a Second Lease on Life
 
 # Do runs ek saath na chalein
 concurrency:
