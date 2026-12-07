@@ -13,6 +13,10 @@ on:
         description: 'Run deep full-database scan & duplicate remover? (true/false)'
         required: false
         default: 'false'
+      merge_split_seasons:
+        description: 'EK BAAR chalao: ek hi series ke alag-alag season docs (jaise Panchayat) ko ek doc me merge karo (true/false)'
+        required: false
+        default: 'false'
       site_url:
         description: 'Target Movie Website URL'
         required: false
@@ -47,6 +51,7 @@ jobs:
           MAX_MOVIES_PER_RUN: ${{ github.event.inputs.max_items || '40' }}
           TARGET_TITLE: ${{ github.event.inputs.target_title || '' }}
           RUN_WEEKLY_CLEANUP: ${{ github.event.inputs.weekly_cleanup || 'false' }}
+          MERGE_SPLIT_SEASONS: ${{ github.event.inputs.merge_split_seasons || 'false' }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
@@ -92,6 +97,7 @@ jobs:
           )
           TARGET_TITLE = os.environ.get("TARGET_TITLE", "").strip()
           RUN_WEEKLY_CLEANUP = os.environ.get("RUN_WEEKLY_CLEANUP", "false").lower() in ("true", "1", "yes")
+          MERGE_SPLIT_SEASONS = os.environ.get("MERGE_SPLIT_SEASONS", "false").lower() in ("true", "1", "yes")
 
           USER_AGENT = (
               "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) "
@@ -886,9 +892,204 @@ jobs:
               return fields if len(fields) > 1 else {}
 
 
+          # ---------------------------------------------------------------- ek series = ek doc (saare seasons usi me)
+          SAME_SHOW_MAX_YEAR_GAP = 12  # isse zyada saal ka farq = alag show (jaise 1990 aur 2014 wali "The Flash")
+
+
+          def doc_seasons(d: dict) -> set:
+              """Is series doc me kaun se seasons pehle se hain."""
+              seasons = set()
+              for k in (d.get("seasonPosts") or {}):
+                  m = re.match(r"s(\d+)$", str(k))
+                  if m:
+                      seasons.add(int(m.group(1)))
+              if not seasons:  # purana doc (seasonPosts se pehle ka): rawTitle se season nikalo
+                  raw = str(d.get("rawTitle", "") or "")
+                  if raw:
+                      seasons.add(clean_movie_title_and_year(raw)[4])
+              return seasons
+
+
+          def season_maps(raw_title: str, episodes: dict):
+              counts = {}
+              for (s_num, _ep) in episodes:
+                  counts[s_num] = counts.get(s_num, 0) + 1
+              raw = (raw_title or "").strip()[:300]
+              return {f"s{s}": raw for s in counts}, {f"s{s}": n for s, n in counts.items()}
+
+
+          def find_series_docs(titles_ref, clean_title: str, year: int):
+              """Isi series ke script-bane docs (purane alag-alag season wale docs bhi)."""
+              found = []
+              try:
+                  for snap in titles_ref.where("title", "==", clean_title).stream():
+                      d = snap.to_dict() or {}
+                      if d.get("type") != "series" or not snap.id.startswith("auto_") or d.get("title") != clean_title:
+                          continue
+                      try:
+                          if abs(int(d.get("year", year) or year) - int(year)) > SAME_SHOW_MAX_YEAR_GAP:
+                              continue
+                      except Exception:
+                          pass
+                      found.append(snap)
+              except Exception as e:
+                  print(f"  [Warn] Series lookup failed for '{clean_title}': {e}")
+              return found
+
+
+          def series_doc_rank(snap):
+              """Canonical doc: jisme zyada seasons hon, phir sabse pehle bana hua (year badalne par bhi stable)."""
+              d = snap.to_dict() or {}
+              created = d.get("createdAt")
+              has_created = 0 if created else 1
+              try:
+                  created_key = created.timestamp() if created else 0.0
+              except Exception:
+                  created_key = 0.0
+              return (-len(doc_seasons(d)), has_created, created_key, int(d.get("year", 9999) or 9999), snap.id)
+
+
+          def choose_series_target(snaps, season: int):
+              """1) jis doc me ye season pehle se hai  2) warna canonical (sabse zyada seasons / sabse purana) doc. Nahi mila to None."""
+              for snap in snaps:
+                  if season in doc_seasons(snap.to_dict() or {}):
+                      return snap
+              if snaps:
+                  return min(snaps, key=series_doc_rank)
+              return None
+
+
+          def adapt_series_payload(data: dict, existing: dict, result: dict, year: int) -> dict:
+              """Pehle se maujood series me naya season jodte waqt: title/poster/description/cast wahi rehte hain,
+              sirf season, episodes, qualities aur 'new' flags update hote hain."""
+              keep = {"isFeatured", "isTrending", "isUpcoming", "isPublished", "updatedAt", "linksVersion", "seasonPosts", "seasonEpisodes"}
+              out = {k: v for k, v in data.items() if k in keep}
+              seasons_in_post = {s for (s, _) in result["episodes"]}
+              max_season = max([int(existing.get("seasonCount", 1) or 1)] + list(seasons_in_post))
+              new_year = max(int(existing.get("year", year) or year), int(year))
+              out["seasonCount"] = max_season
+              out["duration"] = f"Season {max_season}"
+              out["year"] = new_year
+              if "isNewRelease" in data:
+                  out["isNewRelease"] = new_year >= 2025
+              old_q = set(existing.get("availableQualities") or [])
+              out["availableQualities"] = sorted(old_q | set(result["available"]), key=lambda q: QUALITY_SORT.get(q, 9))
+              if not str(existing.get("videoUrl", "")).strip():
+                  out["videoUrl"] = data["videoUrl"]
+                  out["trailerUrl"] = data["trailerUrl"]
+              old_poster = str(existing.get("poster", "") or "")
+              if (not old_poster or old_poster.startswith("drawable://")) and not str(data.get("poster", "")).startswith("drawable://"):
+                  out["poster"] = data["poster"]
+                  out["backdrop"] = data["backdrop"]
+              if not existing.get("castDetails") and data.get("castDetails"):
+                  for k in ("cast", "castDetails", "director", "directorDetails", "writer", "writerDetails", "tmdbId", "castChecked"):
+                      if k in data:
+                          out[k] = data[k]
+              return out
+
+
+          def merge_split_series_docs(titles_ref):
+              """EK BAAR chalane wala tool: ek hi series ke alag-alag season docs (Panchayat 2020 / 2022 / 2024) ko
+              sabse purane doc me merge karta hai. Episodes copy hote hain, phir extra docs delete."""
+              print("=" * 65)
+              print("[Merge Seasons] Ek hi series ke alag-alag season docs dhundh raha hoon...")
+              print("=" * 65)
+              try:
+                  series_snaps = list(titles_ref.where("type", "==", "series").stream())
+              except Exception as e:
+                  print(f"[Merge][Warn] Query failed: {e}")
+                  return
+
+              groups = {}
+              for snap in series_snaps:
+                  d = snap.to_dict() or {}
+                  key = compact_slug(str(d.get("title", "")))
+                  if key and snap.id.startswith("auto_"):
+                      groups.setdefault(key, []).append(snap)
+
+              merged_groups = 0
+              for key, snaps in groups.items():
+                  if len(snaps) < 2:
+                      continue
+                  snaps.sort(key=series_doc_rank)
+                  # sirf wahi docs jinka saal canonical ke 12 saal ke andar ho (alag show na mil jaye)
+                  base_year = int((snaps[0].to_dict() or {}).get("year", 2026) or 2026)
+                  same = [s for s in snaps if abs(int((s.to_dict() or {}).get("year", base_year) or base_year) - base_year) <= SAME_SHOW_MAX_YEAR_GAP]
+                  if len(same) < 2:
+                      continue
+                  canon, others = same[0], same[1:]
+                  c_ref, c_id = canon.reference, canon.id
+                  c = canon.to_dict() or {}
+                  title = c.get("title", key)
+                  print(f"\n[Merge] '{title}': {len(same)} docs -> {c_id} me merge ho rahe hain ({[o.id for o in others]})")
+
+                  all_docs = [c] + [(o.to_dict() or {}) for o in others]
+                  season_posts = {}
+                  for d in all_docs:
+                      for s in doc_seasons(d):
+                          season_posts.setdefault(f"s{s}", str(d.get("rawTitle", "") or "")[:300])
+                      for k, v in (d.get("seasonPosts") or {}).items():
+                          season_posts[k] = v
+
+                  moved = 0
+                  for o in others:
+                      for ep in list(o.reference.collection("episodes").stream()):
+                          target = c_ref.collection("episodes").document(ep.id)
+                          try:
+                              if not target.get().exists:
+                                  ed = ep.to_dict() or {}
+                                  ed["titleId"] = c_id
+                                  target.set(ed)
+                                  moved += 1
+                          except Exception as e:
+                              print(f"  [Merge][Warn] episode {ep.id} copy fail: {e}")
+                              continue
+                          ep.reference.delete()
+                      o.reference.delete()
+
+                  season_eps = {}
+                  for ep in c_ref.collection("episodes").stream():
+                      sn = int((ep.to_dict() or {}).get("seasonNumber", 0) or 0)
+                      if sn:
+                          season_eps[f"s{sn}"] = season_eps.get(f"s{sn}", 0) + 1
+                  max_season = max([int(d.get("seasonCount", 1) or 1) for d in all_docs] + [int(k[1:]) for k in season_eps] + [1])
+                  max_year = max(int(d.get("year", 0) or 0) for d in all_docs)
+                  qualities = set()
+                  for d in all_docs:
+                      qualities |= set(d.get("availableQualities") or [])
+                  stamps_c = [d.get("createdAt") for d in all_docs if d.get("createdAt")]
+                  stamps_u = [d.get("updatedAt") for d in all_docs if d.get("updatedAt")]
+                  upd = {
+                      "seasonPosts": season_posts,
+                      "seasonEpisodes": season_eps,
+                      "seasonCount": max_season,
+                      "duration": f"Season {max_season}",
+                      "episodesCount": sum(season_eps.values()),
+                      "year": max_year,
+                      "isNewRelease": any(bool(d.get("isNewRelease")) for d in all_docs) or max_year >= 2025,
+                      "isFeatured": any(bool(d.get("isFeatured")) for d in all_docs),
+                      "isTrending": any(bool(d.get("isTrending")) for d in all_docs),
+                      "viewsCount": sum(int(d.get("viewsCount", 0) or 0) for d in all_docs),
+                      "availableQualities": sorted(qualities, key=lambda q: QUALITY_SORT.get(q, 9)),
+                  }
+                  if stamps_c:
+                      upd["createdAt"] = max(stamps_c)
+                  if stamps_u:
+                      upd["updatedAt"] = max(stamps_u)
+                  c_ref.update(upd)
+                  merged_groups += 1
+                  print(f"  [Merge OK] '{title}': seasons {sorted(season_eps)}, total {upd['episodesCount']} episodes ({moved} move hue)")
+
+              print("=" * 65)
+              print(f"[Merge Seasons] Done. {merged_groups} series merge hui.")
+              print("=" * 65)
+
+
           def sync_and_clean_series_episodes(titles_ref, doc_id: str, series_title: str, poster: str, episodes_entries: dict, allow_delete: bool = True):
-              """Har episode ka primary stream (videoUrl/streamUrl) + saari qualities (qualityLinks) save karta hai."""
+              """Har episode ka primary stream (videoUrl/streamUrl) + saari qualities (qualityLinks) save karta hai.
+              Purane episodes sirf UNHI seasons me delete hote hain jo abhi sync ho rahe hain (dusre seasons safe)."""
               episodes_col = titles_ref.document(doc_id).collection("episodes")
+              synced_seasons = {s_num for (s_num, _e) in episodes_entries}
 
               valid_ep_doc_ids = set()
               for (s_num, ep_num), entries in sorted(episodes_entries.items()):
@@ -916,25 +1117,29 @@ jobs:
                       merge=True,
                   )
 
+              removed_count, other_count = 0, 0
+              try:
+                  for old_ep in episodes_col.stream():
+                      if old_ep.id in valid_ep_doc_ids:
+                          continue
+                      old_season = int((old_ep.to_dict() or {}).get("seasonNumber", 0) or 0)
+                      if allow_delete and old_season in synced_seasons:
+                          old_ep.reference.delete()
+                          removed_count += 1
+                      else:
+                          other_count += 1
+              except Exception as e:
+                  print(f"  [Warn] Failed checking old episodes for {doc_id}: {e}")
+              if not allow_delete:
+                  print(f"  [Safe] Naye episodes purane se kam mile - purane episodes delete nahi kiye ({doc_id}).")
+
               try:
                   titles_ref.document(doc_id).update({
-                      "episodesCount": len(valid_ep_doc_ids),
+                      "episodesCount": len(valid_ep_doc_ids) + other_count,  # saare seasons ke episodes
                       "updatedAt": firestore.SERVER_TIMESTAMP,
                   })
               except Exception:
                   pass
-
-              removed_count = 0
-              if allow_delete:
-                  try:
-                      for old_ep in episodes_col.stream():
-                          if old_ep.id not in valid_ep_doc_ids:
-                              old_ep.reference.delete()
-                              removed_count += 1
-                  except Exception as e:
-                      print(f"  [Warn] Failed checking old episodes for {doc_id}: {e}")
-              else:
-                  print(f"  [Safe] Naye episodes purane se kam mile - purane episodes delete nahi kiye ({doc_id}).")
 
               return len(valid_ep_doc_ids), removed_count
 
@@ -1102,14 +1307,15 @@ jobs:
 
                   ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, raw_title, poster, hc_eps)
 
-                  s_doc.reference.update({
-                      "videoUrl": first_ep_link,
-                      "trailerUrl": first_ep_link,
-                      "episodesCount": ep_count,
-                      "availableQualities": list_available_qualities(hc_eps.values()),
+                  fix_upd = {
+                      "availableQualities": sorted(set(d.get("availableQualities") or []) | set(list_available_qualities(hc_eps.values())), key=lambda q: QUALITY_SORT.get(q, 9)),
                       "linksVersion": 2,
                       "updatedAt": firestore.SERVER_TIMESTAMP,
-                  })
+                  }
+                  if "gdflix" in video_url:
+                      fix_upd["videoUrl"] = first_ep_link
+                      fix_upd["trailerUrl"] = first_ep_link
+                  s_doc.reference.update(fix_upd)
 
                   fixed_series_count += 1
                   total_episodes_fixed += ep_count
@@ -1155,6 +1361,8 @@ jobs:
               }
               if content_type == "movie":
                   data["qualityLinks"] = result["quality_links"]
+              else:
+                  data["seasonPosts"], data["seasonEpisodes"] = season_maps(raw_title, result["episodes"])
 
               if credits:
                   data.update(credits)
@@ -1187,6 +1395,20 @@ jobs:
               norm_key = normalize_key(clean_title, year)
               doc_id = f"auto_{norm_key}"[:64]
 
+              # series: pehle se doc ho to naya season usi me judta hai (alag doc nahi banta)
+              existing = None
+              if content_type == "series":
+                  target = choose_series_target(find_series_docs(titles_ref, clean_title, year), default_season)
+                  if target:
+                      doc_id, existing = target.id, (target.to_dict() or {})
+              else:
+                  try:
+                      snap = titles_ref.document(doc_id).get()
+                      existing = (snap.to_dict() or {}) if snap.exists else None
+                  except Exception:
+                      existing = None
+              is_new_doc = existing is None
+
               soup = BeautifulSoup(post_html, "lxml")
               poster = extract_poster_from_html(post_html) or "drawable://img_hero_nebula"
               og_desc = soup.find("meta", property="og:description")
@@ -1209,22 +1431,26 @@ jobs:
               elif not TMDB_API_KEY:
                   print("  [TMDB][Warn] TMDB_API_KEY secret set nahi hai - cast/director/writer add nahi hoga.")
 
-              try:
-                  is_new_doc = not titles_ref.document(doc_id).get().exists
-              except Exception:
-                  is_new_doc = True
-
+              # pehle se maujood title ka sirf fix = chup-chaap update (new release/trending me na aaye)
+              is_new_season = (
+                  content_type == "series" and existing is not None
+                  and not ({s for (s, _) in result["episodes"]} <= doc_seasons(existing))
+              )
               payload = compose_payload(
                   author="admin_targeted_action", content_type=content_type, clean_title=clean_title, raw_title=found_title,
                   synopsis=synopsis, poster=poster[:500], genres=genres, rating=rating, language=language, year=year,
                   result=result, credits=credits, is_featured=True, is_trending=True, is_new_doc=is_new_doc,
-                  quiet_update=not is_new_doc,
+                  quiet_update=(not is_new_doc) and (not is_new_season),
               )
+              if content_type == "series" and existing is not None:
+                  payload = adapt_series_payload(payload, existing, result, year)
               titles_ref.document(doc_id).set(payload, merge=True)
 
               if content_type == "series":
-                  ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, clean_title, poster, result["episodes"])
-                  print(f"SUCCESS! Published Series '{clean_title}' with {ep_count} real episodes! Qualities: {result['available']} (Doc ID: {doc_id})")
+                  ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, existing.get("title", clean_title) if existing else clean_title, poster, result["episodes"])
+                  seasons = sorted({s for (s, _) in result["episodes"]})
+                  where = "existing series me jod diya" if existing else "nayi series bani"
+                  print(f"SUCCESS! Series '{clean_title}' season {seasons}: {ep_count} real episodes ({where}). Qualities: {result['available']} (Doc ID: {doc_id})")
               else:
                   print(f"SUCCESS! Published Movie '{clean_title}' ({year}) with {len(result['quality_links'])} quality links! (Doc ID: {doc_id})")
 
@@ -1320,6 +1546,9 @@ jobs:
                   process_single_target(titles_ref, session, DEFAULT_SITE_URL, TARGET_TITLE)
                   return
 
+              if MERGE_SPLIT_SEASONS:
+                  merge_split_series_docs(titles_ref)
+
               now_utc = datetime.datetime.now(datetime.timezone.utc)
               is_sunday = (now_utc.weekday() == 6 and now_utc.hour < 4)
               should_run_weekly = RUN_WEEKLY_CLEANUP or is_sunday
@@ -1346,31 +1575,44 @@ jobs:
                   clean_title, year, language, content_type, default_season = clean_movie_title_and_year(post["raw_title"])
                   norm_key = normalize_key(clean_title, year)
                   doc_id = f"auto_{norm_key}"[:64]
+                  raw_title = post["raw_title"].strip()
+                  existing = None
 
-                  try:
-                      doc_snap = titles_ref.document(doc_id).get()
-                  except Exception as e:
-                      print(f"[Warn] Firestore get failed for {doc_id}: {e}")
-                      doc_snap = None
+                  if content_type == "series":
+                      # ek series ke saare seasons ek hi doc me (saal alag hone par bhi)
+                      target = choose_series_target(find_series_docs(titles_ref, clean_title, year), default_season)
+                      if target:
+                          doc_id, existing = target.id, (target.to_dict() or {})
+                  else:
+                      try:
+                          snap = titles_ref.document(doc_id).get()
+                          existing = (snap.to_dict() or {}) if snap.exists else None
+                      except Exception as e:
+                          print(f"[Warn] Firestore get failed for {doc_id}: {e}")
 
-                  doc_exists = bool(doc_snap and doc_snap.exists)
-                  stored_ep_count = 0
+                  doc_exists = existing is not None
+                  stored_ep_count = int((existing or {}).get("episodesCount", 0) or 0)
+
                   if doc_exists:
-                      d = doc_snap.to_dict() or {}
-                      video_url = str(d.get("videoUrl", "")).strip()
-                      stored_raw_title = str(d.get("rawTitle", "")).strip()
-                      stored_ep_count = int(d.get("episodesCount", 0) or 0)
                       # jo title database me pehle se hai use dobara process nahi karte (warna wo "new release" me aa jati hai)
+                      video_url = str(existing.get("videoUrl", "")).strip()
                       if content_type == "movie" and video_url and len(video_url) > 10:
                           print(f"  [Already Synced Movie] '{clean_title}' ({year}) already exists. Skipping.")
                           skipped_count += 1
                           continue
 
-                      if (content_type == "series" and stored_raw_title == post["raw_title"].strip()
-                              and stored_ep_count > 0):
-                          print(f"  [Already Synced Series] '{clean_title}' has all {stored_ep_count} episodes. Skipping.")
-                          skipped_count += 1
-                          continue
+                      if content_type == "series":
+                          sk = f"s{default_season}"
+                          posts_map = existing.get("seasonPosts") or {}
+                          eps_map = existing.get("seasonEpisodes") or {}
+                          if posts_map:
+                              same = posts_map.get(sk) == raw_title and int(eps_map.get(sk, 0) or 0) > 0
+                          else:
+                              same = str(existing.get("rawTitle", "")).strip() == raw_title and stored_ep_count > 0
+                          if same:
+                              print(f"  [Already Synced Series] '{clean_title}' Season {default_season} already has episodes. Skipping.")
+                              skipped_count += 1
+                              continue
 
                   genres, rating = extract_genres_and_rating(post["html"], clean_title)
 
@@ -1385,7 +1627,9 @@ jobs:
                           print(f"Skipping '{clean_title}' - no stream links found.")
                       continue
 
-                  credits = fetch_tmdb_credits(clean_title, year, content_type)
+                  # cast sirf naye doc ke liye (ya jab pehle kabhi check nahi hua) - TMDB calls bachti hain
+                  need_credits = (not doc_exists) or (not existing.get("castChecked"))
+                  credits = fetch_tmdb_credits(clean_title, year, content_type) if need_credits else None
 
                   poster = (post["poster"] or "drawable://img_hero_nebula")[:500]
                   data = compose_payload(
@@ -1394,17 +1638,25 @@ jobs:
                       rating=rating, language=language, year=year, result=result, credits=credits,
                       is_featured=(idx < 4), is_trending=(idx < 12), is_new_doc=not doc_exists,
                   )
+                  if content_type == "series" and doc_exists:
+                      data = adapt_series_payload(data, existing, result, year)
                   titles_ref.document(doc_id).set(data, merge=True)
 
                   cast_note = f"cast {len(credits.get('castDetails', []))}" if credits else "cast -"
                   if content_type == "series":
+                      seasons_in_post = {s for (s, _) in result["episodes"]}
+                      if (existing or {}).get("seasonEpisodes"):
+                          prev_same = sum(int(existing["seasonEpisodes"].get(f"s{s}", 0) or 0) for s in seasons_in_post)
+                      else:
+                          prev_same = stored_ep_count
                       # naye episodes purane se kam mile to purane delete nahi karte (safety)
-                      allow_delete = (not doc_exists) or len(result["episodes"]) >= stored_ep_count
+                      allow_delete = (not doc_exists) or len(result["episodes"]) >= prev_same
                       ep_count, _ = sync_and_clean_series_episodes(
-                          titles_ref, doc_id, clean_title, poster, result["episodes"], allow_delete=allow_delete
+                          titles_ref, doc_id, (existing or {}).get("title", clean_title), poster, result["episodes"], allow_delete=allow_delete
                       )
                       published_series += 1
-                      print(f"Synced Series '{clean_title}' with {ep_count} real episodes! Qualities: {result['available']} | {cast_note} | Rating: {rating}")
+                      where = "existing series me season joda" if doc_exists else "nayi series"
+                      print(f"Synced Series '{clean_title}' Season {sorted(seasons_in_post)}: {ep_count} real episodes ({where}) | Qualities: {result['available']} | {cast_note} | Rating: {rating}")
                   else:
                       published_movies += 1
                       print(f"Synced Movie '{clean_title}' ({year}) | {len(result['quality_links'])} qualities {result['available']} | {cast_note} | Rating: {rating}")
