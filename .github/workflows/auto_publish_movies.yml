@@ -160,7 +160,25 @@ jobs:
                   return firestore.client()
 
 
-          def sanitize_display_title(raw_title: str) -> str:
+          _OTT_NAME = (r"(?:Netflix|Amazon(?:\s*Prime(?:\s*Video)?)?|Prime\s*Video|Disney\s*\+?(?:\s*Hotstar)?|Jio\s*Hotstar|Hotstar|"
+                       r"Jio\s*Cinema|Zee\s*5|Sony\s*LIV|Voot|MX\s*Player|Apple\s*TV\s*\+?|Lionsgate\s*Play|Sun\s*NXT|Hoichoi|"
+                       r"Crunchyroll|HBO(?:\s*Max)?|Paramount\s*\+|Hulu)")
+          _OTT_WORD = r"(?:Originals?|Specials?|Series|Exclusive|Presents|Plus|Video)"
+          _OTT_BRACKET_RE = re.compile(r"[\(\[]\s*" + _OTT_NAME + r"(?:\s+" + _OTT_WORD + r")*\s*[\)\]]", re.I)
+          _OTT_SEP_TAIL_RE = re.compile(r"\s*[-–—|:]\s*" + _OTT_NAME + r"(?:\s+" + _OTT_WORD + r")*\s*$", re.I)
+          _OTT_WORD_TAIL_RE = re.compile(r"\s+" + _OTT_NAME + r"(?:\s+" + _OTT_WORD + r")*?\s+(?:Originals?|Specials?|Exclusive)\s*$", re.I)
+
+
+          def strip_ott_tags(title: str) -> str:
+              """'Bhool Bhulaiyaa 3 – Netflix Original' -> 'Bhool Bhulaiyaa 3' (Netflix/Amazon/Hotstar/ZEE5... ke tag hatata hai)."""
+              t = _OTT_BRACKET_RE.sub("", title or "")
+              for _ in range(2):
+                  t = _OTT_SEP_TAIL_RE.sub("", t.strip())
+                  t = _OTT_WORD_TAIL_RE.sub("", t.strip())
+              return t.strip()
+
+
+          def sanitize_display_title(raw_title: str, strip_ott: bool = True) -> str:
               text = html.unescape(re.sub(r"<[^>]+>", "", str(raw_title or ""))).strip()
               clean = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", text, flags=re.I)
               clean = re.sub(r"[\(\[]\s*(?:Season|S)\s*\d+.*", "", clean, flags=re.I)
@@ -172,6 +190,8 @@ jobs:
                   maxsplit=1,
                   flags=re.I,
               )[0]
+              if strip_ott:
+                  clean = strip_ott_tags(clean)
               clean = re.sub(r"\b(?:NF|AMZN|DSNP|ZEE5|JIO)\b", "", clean, flags=re.I)
               for opener, closer in [("(", ")"), ("[", "]"), ("{", "}")]:
                   if opener in clean and closer not in clean:
@@ -213,8 +233,8 @@ jobs:
               return clean, year, language, content_type, season_number
 
 
-          def normalize_key(title: str, year: int) -> str:
-              clean = sanitize_display_title(title)
+          def normalize_key(title: str, year: int, strip_ott: bool = True) -> str:
+              clean = sanitize_display_title(title, strip_ott=strip_ott)
               slug = re.sub(r"[^a-z0-9]+", "_", clean.lower()).strip("_")
               return f"{slug}_{year}"
 
@@ -918,14 +938,19 @@ jobs:
               return {f"s{s}": raw for s in counts}, {f"s{s}": n for s, n in counts.items()}
 
 
-          def find_series_docs(titles_ref, clean_title: str, year: int):
+          def find_series_docs(titles_ref, clean_title: str, year: int, legacy_title: str = ""):
               """Isi series ke script-bane docs (purane alag-alag season wale docs bhi)."""
-              found = []
+              found, seen_ids = [], set()
+              queries = [clean_title] + ([legacy_title] if legacy_title and legacy_title != clean_title else [])
               try:
-                  for snap in titles_ref.where("title", "==", clean_title).stream():
+                  snaps = []
+                  for qt in queries:
+                      snaps.extend(titles_ref.where("title", "==", qt).stream())
+                  for snap in snaps:
                       d = snap.to_dict() or {}
-                      if d.get("type") != "series" or not snap.id.startswith("auto_") or d.get("title") != clean_title:
+                      if snap.id in seen_ids or d.get("type") != "series" or not snap.id.startswith("auto_") or d.get("title") not in queries:
                           continue
+                      seen_ids.add(snap.id)
                       try:
                           if abs(int(d.get("year", year) or year) - int(year)) > SAME_SHOW_MAX_YEAR_GAP:
                               continue
@@ -947,6 +972,22 @@ jobs:
               except Exception:
                   created_key = 0.0
               return (-len(doc_seasons(d)), has_created, created_key, int(d.get("year", 9999) or 9999), snap.id)
+
+
+          def get_movie_doc(titles_ref, raw_title: str, year: int, doc_id: str):
+              """Movie doc: naya (saaf naam) id, na mile to purana id (jisme 'Netflix Original' judaa tha). (doc_id, dict|None)"""
+              ids = [doc_id]
+              legacy_id = f"auto_{normalize_key(raw_title, year, strip_ott=False)}"[:64]
+              if legacy_id != doc_id:
+                  ids.append(legacy_id)
+              for did in ids:
+                  try:
+                      snap = titles_ref.document(did).get()
+                      if snap.exists:
+                          return did, (snap.to_dict() or {})
+                  except Exception as e:
+                      print(f"[Warn] Firestore get failed for {did}: {e}")
+              return doc_id, None
 
 
           def choose_series_target(snaps, season: int):
@@ -1449,15 +1490,12 @@ jobs:
               # series: pehle se doc ho to naya season usi me judta hai (alag doc nahi banta)
               existing = None
               if content_type == "series":
-                  target = choose_series_target(find_series_docs(titles_ref, clean_title, year), default_season)
+                  legacy_title = sanitize_display_title(found_title, strip_ott=False)
+                  target = choose_series_target(find_series_docs(titles_ref, clean_title, year, legacy_title), default_season)
                   if target:
                       doc_id, existing = target.id, (target.to_dict() or {})
               else:
-                  try:
-                      snap = titles_ref.document(doc_id).get()
-                      existing = (snap.to_dict() or {}) if snap.exists else None
-                  except Exception:
-                      existing = None
+                  doc_id, existing = get_movie_doc(titles_ref, found_title, year, doc_id)
               is_new_doc = existing is None
 
               soup = BeautifulSoup(post_html, "lxml")
@@ -1685,15 +1723,12 @@ jobs:
 
                   if content_type == "series":
                       # ek series ke saare seasons ek hi doc me (saal alag hone par bhi)
-                      target = choose_series_target(find_series_docs(titles_ref, clean_title, year), default_season)
+                      legacy_title = sanitize_display_title(post["raw_title"], strip_ott=False)
+                      target = choose_series_target(find_series_docs(titles_ref, clean_title, year, legacy_title), default_season)
                       if target:
                           doc_id, existing = target.id, (target.to_dict() or {})
                   else:
-                      try:
-                          snap = titles_ref.document(doc_id).get()
-                          existing = (snap.to_dict() or {}) if snap.exists else None
-                      except Exception as e:
-                          print(f"[Warn] Firestore get failed for {doc_id}: {e}")
+                      doc_id, existing = get_movie_doc(titles_ref, post["raw_title"], year, doc_id)
 
                   doc_exists = existing is not None
                   stored_ep_count = int((existing or {}).get("episodesCount", 0) or 0)
