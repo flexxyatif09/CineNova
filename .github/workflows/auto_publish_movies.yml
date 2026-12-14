@@ -1,12 +1,10 @@
 name: CineNova Auto-Publish Movies & Series (Single File)
 
 on:
-  schedule:
-    - cron: '0 */3 * * *'
   workflow_dispatch:
     inputs:
       target_title:
-        description: 'Target Movie/Series name (e.g. "Peddi", "Loki Season 1" - series me saare seasons khud add honge. Leave empty to auto-sync catalog & fix all GDFlix)'
+        description: 'Target Movie/Series name (e.g. "Peddi", "Loki Season 1" - series me saare seasons khud add honge. Leave empty to auto-sync latest catalog)'
         required: false
         default: ''
       weekly_cleanup:
@@ -1280,93 +1278,6 @@ jobs:
               return docs_info
 
 
-          def fix_all_gdflix_titles_in_firestore(titles_ref, session, base_url: str):
-              print("=" * 65)
-              print("[GDFlix Auto-Fixer] Scanning Web Series in Firestore for GDFlix links...")
-              print("=" * 65)
-
-              try:
-                  series_docs = list(titles_ref.where("type", "==", "series").stream())
-              except Exception as e:
-                  print(f"[Warn] Querying series failed: {e}. Falling back to full scan...")
-                  series_docs = [d for d in titles_ref.stream() if (d.to_dict() or {}).get("type") == "series"]
-
-              print(f"Found {len(series_docs)} total Web Series in database to inspect.")
-
-              fixed_series_count = 0
-              total_episodes_fixed = 0
-
-              for s_doc in series_docs:
-                  d = s_doc.to_dict() or {}
-                  raw_title = str(d.get("title", "")).strip()
-                  doc_id = s_doc.id
-                  video_url = str(d.get("videoUrl", "")).lower()
-
-                  has_gdflix = "gdflix" in video_url
-
-                  if not has_gdflix:
-                      try:
-                          first_eps = list(s_doc.reference.collection("episodes").limit(1).stream())
-                          if first_eps:
-                              ep_url = str(first_eps[0].to_dict().get("videoUrl", "")).lower()
-                              if "gdflix" in ep_url:
-                                  has_gdflix = True
-                      except Exception:
-                          pass
-
-                  if not has_gdflix:
-                      continue
-
-                  print(f"\n[Fixing GDFlix Series] '{raw_title}' ({doc_id}) -> Fetching HubCloud from {base_url}...")
-
-                  post_url, post_html, found_title = search_real_post(session, base_url, raw_title, require_series=True)
-                  if not post_url or not post_html:
-                      clean_t = sanitize_display_title(raw_title)
-                      post_url, post_html, found_title = search_real_post(session, base_url, clean_t, require_series=True)
-
-                  if not post_url or not post_html:
-                      print(f"  [Skip] Could not find post on {base_url} for '{raw_title}'")
-                      continue
-
-                  episodes_entries, reasons = build_series_entries(session, post_url, post_html)
-                  if not episodes_entries:
-                      print(f"  [Skip] No valid HubCloud episodes found for '{raw_title}' {reasons}")
-                      continue
-
-                  hc_eps = {}
-                  for key, ents in episodes_entries.items():
-                      primary = pick_primary(ents)
-                      if primary and "gdflix" not in primary.lower():
-                          hc_eps[key] = ents
-                  if not hc_eps:
-                      print(f"  [Skip] Extracted links still had GDFlix for '{raw_title}'")
-                      continue
-
-                  poster = str(d.get("poster", "") or "drawable://img_hero_nebula")
-                  sorted_keys = sorted(hc_eps.keys())
-                  first_ep_link = pick_primary(hc_eps[sorted_keys[0]])
-
-                  ep_count, _ = sync_and_clean_series_episodes(titles_ref, doc_id, raw_title, poster, hc_eps)
-
-                  fix_upd = {
-                      "availableQualities": sorted(set(d.get("availableQualities") or []) | set(list_available_qualities(hc_eps.values())), key=lambda q: QUALITY_SORT.get(q, 9)),
-                      "linksVersion": 2,
-                      "updatedAt": firestore.SERVER_TIMESTAMP,
-                  }
-                  if "gdflix" in video_url:
-                      fix_upd["videoUrl"] = first_ep_link
-                      fix_upd["trailerUrl"] = first_ep_link
-                  s_doc.reference.update(fix_upd)
-
-                  fixed_series_count += 1
-                  total_episodes_fixed += ep_count
-                  print(f"  [SUCCESS] All {ep_count} episodes of '{raw_title}' replaced with HubCloud (all qualities)!")
-
-              print("=" * 65)
-              print(f"[GDFlix Auto-Fixer] Completed! Fixed {fixed_series_count} Series ({total_episodes_fixed} episodes updated to HubCloud).")
-              print("=" * 65)
-
-
           def compose_payload(*, author, content_type, clean_title, raw_title, synopsis, poster, genres, rating, language,
                               year, result, credits, is_featured, is_trending, is_new_doc, quiet_update=False):
               stream_link = result["stream"]
@@ -1702,8 +1613,6 @@ jobs:
               else:
                   print("[Fast Quota-Saver Mode] Skipping full database scan to conserve daily Firestore quota.")
                   print("  (Deep database cleanup is scheduled once a week on Sundays).")
-
-              fix_all_gdflix_titles_in_firestore(titles_ref, session, DEFAULT_SITE_URL)
 
               print(f"Scraping up to {MAX_MOVIES_PER_RUN} recent posts from {DEFAULT_SITE_URL} ...")
               posts = fetch_recent_posts(session, DEFAULT_SITE_URL, MAX_MOVIES_PER_RUN)
