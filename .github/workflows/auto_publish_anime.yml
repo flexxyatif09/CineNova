@@ -1,9 +1,6 @@
 name: CineNova Auto-Publish Anime Series & Movies
 
 on:
-  # Har 3 ghante me automatically chalega
-  schedule:
-    - cron: '0 */3 * * *'
   # GitHub Actions tab se manual run
   workflow_dispatch:
     inputs:
@@ -1673,3 +1670,4 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
+
