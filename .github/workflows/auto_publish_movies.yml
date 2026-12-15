@@ -25,7 +25,7 @@ on:
         default: '40'
 
 jobs:
-  sync-catalog-to-firestore:
+  sync-catalog-to-supabase:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -38,13 +38,13 @@ jobs:
       - name: Install Dependencies
         run: |
           pip install --upgrade pip
-          pip install requests beautifulsoup4 cloudscraper firebase-admin lxml
+          pip install requests beautifulsoup4 cloudscraper lxml
 
       - name: Run CineNova Movies & Series Engine
         shell: python
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          FIREBASE_DATABASE_ID: "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           MOVIES_SITE_URL: ${{ github.event.inputs.site_url || vars.MOVIES_SITE_URL || '' }}
           MAX_MOVIES_PER_RUN: ${{ github.event.inputs.max_items || '40' }}
           TARGET_TITLE: ${{ github.event.inputs.target_title || '' }}
@@ -55,7 +55,7 @@ jobs:
         run: |
           #!/usr/bin/env python3
           """
-          CineNova Automated Movie & Web Series Scraper + Firestore Publisher
+          CineNova Automated Movie & Web Series Scraper + Supabase Publisher
           ====================================================================
           - Optimized for Quota Safety:
             * Fast Quota-Saver Mode: Normal runs only check newly scraped items (< 50 reads).
@@ -67,7 +67,7 @@ jobs:
           - Category Classifier: Trending, Featured, New Releases, Top Rated.
           - Clean Title Sanitizer & Strict Multi-Season/Episode Extraction.
           - ALL QUALITIES: har movie / har episode ke liye 480p, 720p, 1080p, 2160p ke hubcloud + pixeldrain links
-            (Firestore field: qualityLinks). Primary stream (videoUrl): 720p -> 1080p -> 2160p -> 480p (last resort).
+            (Supabase column: quality_links). Primary stream (videoUrl): 720p -> 1080p -> 2160p -> 480p (last resort).
           - ZIP RULE: BATCH/ZIP buttons aur zip/range links kabhi episodes me nahi jate; sirf-zip series add nahi hoti.
           - CAST: TMDB se cast / director / writer + photo links (secret TMDB_API_KEY).
           """
@@ -82,17 +82,11 @@ jobs:
           import time
           from urllib.parse import quote_plus, urljoin, urlparse
 
-          import firebase_admin
           from bs4 import BeautifulSoup
-          from firebase_admin import credentials, firestore
           import requests
 
           DEFAULT_SITE_URL = os.environ.get("MOVIES_SITE_URL", os.environ.get("SITE_URL", "https://new11.movies4u.garden")).rstrip("/")
           MAX_MOVIES_PER_RUN = int(os.environ.get("MAX_MOVIES_PER_RUN", os.environ.get("MAX_MOVIES", 45)))
-          FIREBASE_DATABASE_ID = os.environ.get(
-              "FIREBASE_DATABASE_ID",
-              "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841",
-          )
           TARGET_TITLE = os.environ.get("TARGET_TITLE", "").strip()
           RUN_WEEKLY_CLEANUP = os.environ.get("RUN_WEEKLY_CLEANUP", "false").lower() in ("true", "1", "yes")
           MERGE_SPLIT_SEASONS = os.environ.get("MERGE_SPLIT_SEASONS", "false").lower() in ("true", "1", "yes")
@@ -136,26 +130,351 @@ jobs:
               return session
 
 
-          def init_firestore_db():
-              raw_service_account = os.environ.get("FIREBASE_SERVICE_ACCOUNT", "").strip()
-              if not raw_service_account:
-                  print("ERROR: FIREBASE_SERVICE_ACCOUNT secret is empty! Add it in GitHub Settings -> Secrets.")
-                  sys.exit(1)
+          # ---------------------------------------------------------------- Supabase (PostgREST) database layer
+          # Baaki poora code Firestore-style (document / set / update / stream) me likha hai. Ye layer wahi calls
+          # Supabase ke `titles` aur `episodes` tables par chalati hai (camelCase <-> snake_case mapping ke saath).
 
-              service_account_dict = json.loads(raw_service_account)
-              print(f"Authenticated with Firebase Project: {service_account_dict.get('project_id')}")
-              cred = credentials.Certificate(service_account_dict)
-              if not firebase_admin._apps:
-                  firebase_admin.initialize_app(cred)
 
-              target_db_id = FIREBASE_DATABASE_ID or "ai-studio-android-devbuild-a9589065-5570-4074-a613-1c0430bf6841"
+          class firestore:  # shim: purane code ka firestore.SERVER_TIMESTAMP chalta rahe
+              SERVER_TIMESTAMP = "__SERVER_TIMESTAMP__"
+
+
+          SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+          SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+          SCRIPT_AUTHORS = {"github_automation", "admin_targeted_action"}
+
+          SCHEMA_FIX_SQL = """alter table public.titles
+            add column if not exists raw_title text not null default '',
+            add column if not exists season_posts jsonb not null default '{}'::jsonb,
+            add column if not exists season_episodes jsonb not null default '{}'::jsonb;"""
+
+          # firestore-style key -> supabase column
+          TITLE_COLS = {
+              "authorId": "author_id", "type": "type", "title": "title", "description": "description",
+              "poster": "poster", "backdrop": "backdrop", "genres": "genres", "cast": "cast_list",
+              "castDetails": "cast_details", "director": "director", "writer": "writer", "language": "language",
+              "year": "year", "rating": "rating", "ageRating": "age_rating", "duration": "duration",
+              "trailerUrl": "trailer_url", "videoUrl": "video_url", "streamUrl": "stream_url",
+              "availableQualities": "available_qualities", "qualityLinks": "quality_links",
+              "subtitles": "subtitles", "audioTracks": "audio_tracks", "isFeatured": "is_featured",
+              "isTrending": "is_trending", "isNewRelease": "is_new_release", "isUpcoming": "is_upcoming",
+              "isPublished": "is_published", "viewsCount": "views_count", "seasonCount": "season_count",
+              "createdAt": "created_at", "updatedAt": "updated_at", "directorPhoto": "director_photo",
+              "writerPhoto": "writer_photo", "rawTitle": "raw_title", "seasonPosts": "season_posts",
+              "seasonEpisodes": "season_episodes",
+          }
+          EP_COLS = {
+              "titleId": "title_id", "authorId": "author_id", "seasonNumber": "season_number",
+              "episodeNumber": "episode_number", "title": "title", "description": "synopsis",
+              "thumbnail": "thumbnail", "duration": "duration", "videoUrl": "video_url", "streamUrl": "stream_url",
+              "availableQualities": "available_qualities", "qualityLinks": "quality_links",
+              "subtitles": "subtitles", "isPublished": "is_published", "createdAt": "created_at",
+              "updatedAt": "updated_at",
+          }
+          _TEXT_COLS = {
+              "author_id", "type", "title", "description", "poster", "backdrop", "director", "director_photo",
+              "writer", "writer_photo", "language", "age_rating", "duration", "trailer_url", "video_url",
+              "stream_url", "raw_title", "synopsis", "thumbnail",
+          }
+          _JSON_LIST_COLS = {
+              "genres", "cast_list", "cast_details", "available_qualities", "quality_links", "subtitles", "audio_tracks",
+          }
+          _JSON_MAP_COLS = {"season_posts", "season_episodes"}
+          _TS_COLS = {"created_at", "updated_at"}
+
+
+          def _now_iso() -> str:
+              return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+          def _parse_ts(value):
+              if not isinstance(value, str):
+                  return value
               try:
-                  client = firestore.client(database_id=target_db_id)
-                  print(f"Connected to Firestore Database: '{target_db_id}'")
-                  return client
+                  return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except Exception:
+                  return value
+
+
+          def _clean_value(col: str, value):
+              """Supabase ke constraints (NOT NULL, range checks) ke hisaab se value saaf karta hai."""
+              if value is firestore.SERVER_TIMESTAMP or value == firestore.SERVER_TIMESTAMP:
+                  return _now_iso()
+              if isinstance(value, datetime.datetime):
+                  return value.isoformat()
+              if col in _TEXT_COLS:
+                  return "" if value is None else str(value)
+              if col in _JSON_LIST_COLS:
+                  return list(value) if isinstance(value, (list, tuple, set)) else ([] if value is None else value)
+              if col in _JSON_MAP_COLS:
+                  return dict(value) if isinstance(value, dict) else {}
+              if col == "year":
+                  try:
+                      return min(2100, max(1900, int(value)))
+                  except Exception:
+                      return 2026
+              if col == "rating":
+                  try:
+                      return round(min(10.0, max(0.0, float(value))), 2)
+                  except Exception:
+                      return 0
+              if col == "season_count":
+                  try:
+                      return min(100, max(1, int(value)))
+                  except Exception:
+                      return 1
+              if col == "views_count":
+                  try:
+                      return max(0, int(value))
+                  except Exception:
+                      return 0
+              return value
+
+
+          def _to_row(data: dict, cols: dict, kind: str) -> dict:
+              """Firestore-style dict -> Supabase row dict. Jo field table me nahi hai wo chhod diya jata hai."""
+              row = {}
+              for key, value in (data or {}).items():
+                  col = cols.get(key)
+                  if col:
+                      row[col] = _clean_value(col, value)
+              if kind == "titles":
+                  if "video_url" in row and "stream_url" not in row:
+                      row["stream_url"] = row["video_url"]
+                  for details_key, photo_col in (("directorDetails", "director_photo"), ("writerDetails", "writer_photo")):
+                      people = (data or {}).get(details_key)
+                      if people:
+                          row[photo_col] = next((p.get("photo", "") for p in people if p.get("photo")), "")
+              else:
+                  if "quality_links" in row and "available_qualities" not in row:
+                      row["available_qualities"] = sorted({q.get("quality", "") for q in row["quality_links"] if q.get("quality")})
+              return row
+
+
+          def _from_row(row: dict, cols: dict) -> dict:
+              rev = {v: k for k, v in cols.items()}
+              out = {}
+              for col, value in (row or {}).items():
+                  key = rev.get(col)
+                  if not key:
+                      continue
+                  out[key] = _parse_ts(value) if col in _TS_COLS else value
+              return out
+
+
+          class SupabaseError(Exception):
+              pass
+
+
+          class _SB:
+              def __init__(self, url: str, key: str, http=None):
+                  self.url = url
+                  self.http = http or requests.Session()
+                  self.headers = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+              def request(self, method: str, table: str, params=None, body=None, prefer: str = ""):
+                  headers = dict(self.headers)
+                  if prefer:
+                      headers["Prefer"] = prefer
+                  last = None
+                  for attempt in range(4):
+                      try:
+                          r = self.http.request(method, f"{self.url}/rest/v1/{table}", params=params, json=body, headers=headers, timeout=30)
+                      except Exception as e:
+                          last = str(e)
+                          time.sleep(1.5 * (attempt + 1))
+                          continue
+                      if r.status_code in (429, 502, 503, 504):
+                          last = f"HTTP {r.status_code}"
+                          time.sleep(1.5 * (attempt + 1))
+                          continue
+                      return r
+                  raise SupabaseError(f"{method} {table} failed: {last}")
+
+              @staticmethod
+              def check(r, what: str):
+                  if r.status_code >= 400:
+                      raise SupabaseError(f"{what} -> HTTP {r.status_code}: {str(r.text)[:300]}")
+                  return r
+
+              def select_all(self, table: str, params: dict, page: int = 1000):
+                  rows, offset = [], 0
+                  while True:
+                      p = dict(params)
+                      p["limit"], p["offset"] = str(page), str(offset)
+                      r = self.check(self.request("GET", table, params=p), f"select {table}")
+                      chunk = r.json() or []
+                      rows.extend(chunk)
+                      if len(chunk) < page:
+                          return rows
+                      offset += page
+
+
+          class _Snap:
+              def __init__(self, ref, id_, row, cols):
+                  self.reference = ref
+                  self.id = id_
+                  self.exists = row is not None
+                  self._row = row
+                  self._cols = cols
+                  self._extra = {}
+
+              def to_dict(self):
+                  if self._row is None:
+                      return None
+                  d = _from_row(self._row, self._cols)
+                  d.update(self._extra)
+                  return d
+
+
+          class _Query:
+              def __init__(self, col, filters):
+                  self._col, self._filters = col, filters
+
+              def where(self, field, op, value):
+                  if op != "==":
+                      raise SupabaseError("sirf '==' filter supported hai")
+                  return _Query(self._col, self._filters + [(field, value)])
+
+              def stream(self):
+                  params = {"select": "*", "order": "id.asc"}
+                  for field, value in self._filters:
+                      col = TITLE_COLS.get(field, field)
+                      params[col] = f"eq.{value if not isinstance(value, bool) else str(value).lower()}"
+                  rows = self._col._sb.select_all("titles", params)
+                  return [_Snap(TitleRef(self._col._sb, r["id"]), r["id"], r, TITLE_COLS) for r in rows]
+
+
+          class TitlesCol:
+              def __init__(self, sb):
+                  self._sb = sb
+
+              def document(self, id_):
+                  return TitleRef(self._sb, id_)
+
+              def where(self, field, op, value):
+                  return _Query(self, []).where(field, op, value)
+
+              def stream(self):
+                  return _Query(self, []).stream()
+
+
+          class TitleRef:
+              def __init__(self, sb, id_):
+                  self._sb, self.id = sb, id_
+
+              def _fetch(self):
+                  r = self._sb.check(self._sb.request("GET", "titles", params={"select": "*", "id": f"eq.{self.id}", "limit": "1"}), "get title")
+                  rows = r.json() or []
+                  return rows[0] if rows else None
+
+              def get(self):
+                  return _Snap(self, self.id, self._fetch(), TITLE_COLS)
+
+              def set(self, data: dict, merge: bool = False):
+                  row = _to_row(data, TITLE_COLS, "titles")
+                  current = self._fetch()
+                  if current is not None:
+                      for col in _JSON_MAP_COLS:  # nested map merge (Firestore merge=True jaisa)
+                          if col in row and merge:
+                              row[col] = {**(current.get(col) or {}), **row[col]}
+                      if row:
+                          self._sb.check(self._sb.request("PATCH", "titles", params={"id": f"eq.{self.id}"}, body=row, prefer="return=minimal"), f"update title {self.id}")
+                      return
+                  row["id"] = self.id
+                  row.setdefault("title", self.id)
+                  self._sb.check(self._sb.request("POST", "titles", body=row, prefer="return=minimal"), f"insert title {self.id}")
+
+              def update(self, data: dict):
+                  row = _to_row(data, TITLE_COLS, "titles")
+                  if not row:
+                      return
+                  r = self._sb.check(self._sb.request("PATCH", "titles", params={"id": f"eq.{self.id}", "select": "id"}, body=row, prefer="return=representation"), f"update title {self.id}")
+                  if not (r.json() or []):
+                      raise SupabaseError(f"title {self.id} not found")
+
+              def delete(self):
+                  self._sb.check(self._sb.request("DELETE", "titles", params={"id": f"eq.{self.id}"}, prefer="return=minimal"), f"delete title {self.id}")
+
+              def collection(self, name: str):
+                  if name != "episodes":
+                      raise SupabaseError(f"unknown subcollection {name}")
+                  return EpisodesCol(self._sb, self.id)
+
+
+          class EpisodesCol:
+              def __init__(self, sb, title_id):
+                  self._sb, self._title_id = sb, title_id
+
+              def document(self, doc_id):
+                  return EpisodeRef(self._sb, self._title_id, doc_id)
+
+              def stream(self):
+                  rows = self._sb.select_all("episodes", {"select": "*", "title_id": f"eq.{self._title_id}", "order": "season_number.asc,episode_number.asc"})
+                  return [_Snap(EpisodeRef(self._sb, self._title_id, r["doc_id"]), r["doc_id"], r, EP_COLS) for r in rows]
+
+
+          class EpisodeRef:
+              def __init__(self, sb, title_id, doc_id):
+                  self._sb, self._title_id, self.id = sb, title_id, doc_id
+
+              def _flt(self):
+                  return {"title_id": f"eq.{self._title_id}", "doc_id": f"eq.{self.id}"}
+
+              def get(self):
+                  r = self._sb.check(self._sb.request("GET", "episodes", params={"select": "*", **self._flt(), "limit": "1"}), "get episode")
+                  rows = r.json() or []
+                  return _Snap(self, self.id, rows[0] if rows else None, EP_COLS)
+
+              def set(self, data: dict, merge: bool = False):
+                  row = _to_row(data, EP_COLS, "episodes")
+                  row.pop("title_id", None)
+                  r = self._sb.check(self._sb.request("PATCH", "episodes", params={**self._flt(), "select": "doc_id"}, body=row, prefer="return=representation"), f"update episode {self.id}") if row else None
+                  if r is not None and (r.json() or []):
+                      return
+                  m = re.match(r"s(\d+)_ep(\d+)$", self.id)
+                  row.update({"title_id": self._title_id, "doc_id": self.id})
+                  if m:
+                      row.setdefault("season_number", int(m.group(1)))
+                      row.setdefault("episode_number", int(m.group(2)))
+                  row.setdefault("title", f"Episode {row.get('episode_number', 1)}")
+                  row.setdefault("author_id", "github_automation")
+                  self._sb.check(self._sb.request("POST", "episodes", body=row, prefer="return=minimal"), f"insert episode {self.id}")
+
+              def delete(self):
+                  self._sb.check(self._sb.request("DELETE", "episodes", params=self._flt(), prefer="return=minimal"), f"delete episode {self.id}")
+
+
+          class _DB:
+              def __init__(self, sb):
+                  self._sb = sb
+
+              def collection(self, name: str):
+                  if name != "titles":
+                      raise SupabaseError(f"unknown collection {name}")
+                  return TitlesCol(self._sb)
+
+
+          def init_database():
+              if not SUPABASE_URL or not SUPABASE_KEY:
+                  print("ERROR: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY secret empty hai! GitHub Settings -> Secrets me add karo.")
+                  sys.exit(1)
+              sb = _SB(SUPABASE_URL, SUPABASE_KEY)
+              try:
+                  r = sb.request("GET", "titles", params={"select": "id,raw_title,season_posts,season_episodes", "limit": "1"})
               except Exception as e:
-                  print(f"[Warn] Direct connect failed: {e}. Trying default fallback...")
-                  return firestore.client()
+                  print(f"ERROR: Supabase se connect nahi hua: {e}")
+                  sys.exit(1)
+              if r.status_code in (401, 403):
+                  print("ERROR: Supabase key galat hai (401/403). SUPABASE_SERVICE_ROLE_KEY secret check karo (service_role / secret key chahiye).")
+                  sys.exit(1)
+              if r.status_code >= 400:
+                  print(f"ERROR: titles table ka check fail (HTTP {r.status_code}): {str(r.text)[:200]}")
+                  print("Agar 'column ... does not exist' dikhe to Supabase SQL Editor me ye ek baar chalao:\n")
+                  print(SCHEMA_FIX_SQL)
+                  sys.exit(1)
+              print("Connected to Supabase (titles + episodes tables OK).")
+              return _DB(sb)
 
 
           _OTT_NAME = (r"(?:Netflix|Amazon(?:\s*Prime(?:\s*Video)?)?|Prime\s*Video|Disney\s*\+?(?:\s*Hotstar)?|Jio\s*Hotstar|Hotstar|"
@@ -415,7 +734,7 @@ jobs:
 
 
           def format_quality_links(entries):
-              """Firestore ke liye: sirf hubcloud + pixeldrain, quality ke hisaab se sorted."""
+              """Database ke liye: sirf hubcloud + pixeldrain, quality ke hisaab se sorted."""
               out = []
               for e in sorted(entries, key=lambda x: (QUALITY_SORT.get(x.get("quality", ""), 9), x.get("label", ""))):
                   if not (e.get("hubcloud") or e.get("pixeldrain")):
@@ -921,6 +1240,8 @@ jobs:
                   m = re.match(r"s(\d+)$", str(k))
                   if m:
                       seasons.add(int(m.group(1)))
+              for sn in (d.get("_episodeSeasons") or []):
+                  seasons.add(int(sn))
               if not seasons:  # purana doc (seasonPosts se pehle ka): rawTitle se season nikalo
                   raw = str(d.get("rawTitle", "") or "")
                   if raw:
@@ -946,7 +1267,8 @@ jobs:
                       snaps.extend(titles_ref.where("title", "==", qt).stream())
                   for snap in snaps:
                       d = snap.to_dict() or {}
-                      if snap.id in seen_ids or d.get("type") != "series" or not snap.id.startswith("auto_") or d.get("title") not in queries:
+                      is_script_doc = snap.id.startswith("auto_") or d.get("authorId") in SCRIPT_AUTHORS
+                      if snap.id in seen_ids or d.get("type") != "series" or not is_script_doc or d.get("title") not in queries:
                           continue
                       seen_ids.add(snap.id)
                       try:
@@ -954,6 +1276,12 @@ jobs:
                               continue
                       except Exception:
                           pass
+                      if not d.get("seasonPosts") and hasattr(snap, "_extra"):  # migrated doc: seasons episodes se pata karo
+                          try:
+                              eps = snap.reference.collection("episodes").stream()
+                              snap._extra["_episodeSeasons"] = sorted({int((e.to_dict() or {}).get("seasonNumber", 0) or 0) for e in eps} - {0})
+                          except Exception:
+                              pass
                       found.append(snap)
               except Exception as e:
                   print(f"  [Warn] Series lookup failed for '{clean_title}': {e}")
@@ -984,7 +1312,13 @@ jobs:
                       if snap.exists:
                           return did, (snap.to_dict() or {})
                   except Exception as e:
-                      print(f"[Warn] Firestore get failed for {did}: {e}")
+                      print(f"[Warn] Database get failed for {did}: {e}")
+              for t in dict.fromkeys([sanitize_display_title(raw_title), sanitize_display_title(raw_title, strip_ott=False)]):
+                  try:
+                      for snap in titles_ref.where("type", "==", "movie").where("title", "==", t).where("year", "==", int(year)).stream():
+                          return snap.id, (snap.to_dict() or {})
+                  except Exception as e:
+                      print(f"[Warn] Movie lookup failed for '{t}': {e}")
               return doc_id, None
 
 
@@ -1135,6 +1469,9 @@ jobs:
                   link = pick_primary(entries)
                   if not link:
                       continue
+                  if not (1 <= int(s_num) <= 100 and 1 <= int(ep_num) <= 500):
+                      print(f"  [Warn] Season {s_num} Episode {ep_num} database ki range (S1-100, E1-500) se bahar - skip.")
+                      continue
                   ep_doc_id = f"s{s_num}_ep{ep_num}"
                   valid_ep_doc_ids.add(ep_doc_id)
                   episodes_col.document(ep_doc_id).set(
@@ -1242,7 +1579,7 @@ jobs:
 
 
           def cleanup_titles_and_duplicates_in_firestore(titles_ref):
-              print("Running Weekly Firestore Title Sanitizer & Duplicate Remover...")
+              print("Running Weekly Title Sanitizer...")
               docs_info = []
               for doc in titles_ref.stream():
                   d = doc.to_dict() or {}
@@ -1589,7 +1926,7 @@ jobs:
 
 
           def main():
-              db = init_firestore_db()
+              db = init_database()
               session = create_http_session()
               titles_ref = db.collection("titles")
 
@@ -1611,7 +1948,7 @@ jobs:
                   print("[Weekly Mode Active] Running complete database scan & duplicate removal...")
                   cleanup_titles_and_duplicates_in_firestore(titles_ref)
               else:
-                  print("[Fast Quota-Saver Mode] Skipping full database scan to conserve daily Firestore quota.")
+                  print("[Fast Quota-Saver Mode] Skipping full database scan to keep database reads low.")
                   print("  (Deep database cleanup is scheduled once a week on Sundays).")
 
               print(f"Scraping up to {MAX_MOVIES_PER_RUN} recent posts from {DEFAULT_SITE_URL} ...")
@@ -1639,84 +1976,4 @@ jobs:
                   else:
                       doc_id, existing = get_movie_doc(titles_ref, post["raw_title"], year, doc_id)
 
-                  doc_exists = existing is not None
-                  stored_ep_count = int((existing or {}).get("episodesCount", 0) or 0)
-
-                  if doc_exists:
-                      # jo title database me pehle se hai use dobara process nahi karte (warna wo "new release" me aa jati hai)
-                      video_url = str(existing.get("videoUrl", "")).strip()
-                      if content_type == "movie" and video_url and len(video_url) > 10:
-                          print(f"  [Already Synced Movie] '{clean_title}' ({year}) already exists. Skipping.")
-                          skipped_count += 1
-                          continue
-
-                      if content_type == "series":
-                          sk = f"s{default_season}"
-                          posts_map = existing.get("seasonPosts") or {}
-                          eps_map = existing.get("seasonEpisodes") or {}
-                          if posts_map:
-                              same = posts_map.get(sk) == raw_title and int(eps_map.get(sk, 0) or 0) > 0
-                          else:
-                              same = str(existing.get("rawTitle", "")).strip() == raw_title and stored_ep_count > 0
-                          if same:
-                              print(f"  [Already Synced Series] '{clean_title}' Season {default_season} already has episodes. Skipping.")
-                              skipped_count += 1
-                              continue
-
-                  genres, rating = extract_genres_and_rating(post["html"], clean_title)
-
-                  result = resolve_links(session, post["url"], post["html"], content_type, default_season)
-                  for why in result.get("reasons", []):
-                      print(f"  [Info] '{clean_title}': {why}")
-                  if not result["ok"]:
-                      if result.get("zip"):
-                          print(f"[Skip-ZIP] '{clean_title}' sirf ZIP/BATCH me hai (alag episodes nahi) - add nahi ki.")
-                          skipped_zip += 1
-                      else:
-                          print(f"Skipping '{clean_title}' - no stream links found.")
-                      continue
-
-                  # cast sirf naye doc ke liye (ya jab pehle kabhi check nahi hua) - TMDB calls bachti hain
-                  need_credits = (not doc_exists) or (not existing.get("castChecked"))
-                  credits = fetch_tmdb_credits(clean_title, year, content_type) if need_credits else None
-
-                  poster = (post["poster"] or "drawable://img_hero_nebula")[:500]
-                  data = compose_payload(
-                      author="github_automation", content_type=content_type, clean_title=clean_title,
-                      raw_title=post["raw_title"], synopsis=post["synopsis"], poster=poster, genres=genres,
-                      rating=rating, language=language, year=year, result=result, credits=credits,
-                      is_featured=(idx < 4), is_trending=(idx < 12), is_new_doc=not doc_exists,
-                  )
-                  if content_type == "series" and doc_exists:
-                      data = adapt_series_payload(data, existing, result, year)
-                  titles_ref.document(doc_id).set(data, merge=True)
-
-                  cast_note = f"cast {len(credits.get('castDetails', []))}" if credits else "cast -"
-                  if content_type == "series":
-                      seasons_in_post = {s for (s, _) in result["episodes"]}
-                      if (existing or {}).get("seasonEpisodes"):
-                          prev_same = sum(int(existing["seasonEpisodes"].get(f"s{s}", 0) or 0) for s in seasons_in_post)
-                      else:
-                          prev_same = stored_ep_count
-                      # naye episodes purane se kam mile to purane delete nahi karte (safety)
-                      allow_delete = (not doc_exists) or len(result["episodes"]) >= prev_same
-                      ep_count, _ = sync_and_clean_series_episodes(
-                          titles_ref, doc_id, (existing or {}).get("title", clean_title), poster, result["episodes"], allow_delete=allow_delete
-                      )
-                      published_series += 1
-                      where = "existing series me season joda" if doc_exists else "nayi series"
-                      print(f"Synced Series '{clean_title}' Season {sorted(seasons_in_post)}: {ep_count} real episodes ({where}) | Qualities: {result['available']} | {cast_note} | Rating: {rating}")
-                  else:
-                      published_movies += 1
-                      print(f"Synced Movie '{clean_title}' ({year}) | {len(result['quality_links'])} qualities {result['available']} | {cast_note} | Rating: {rating}")
-
-              print("=" * 65)
-              print(
-                  f"Run Complete: Published {published_movies} Movies, {published_series} Series. "
-                  f"Skipped {skipped_count} existing, {skipped_zip} zip-only series."
-              )
-              print("=" * 65)
-
-
-          if __name__ == "__main__":
-              main()
+                  doc_exists = existing is not
