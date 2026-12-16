@@ -856,10 +856,18 @@ jobs:
           _LANG_NAMES = (r"(?:Hindi|Tamil|Telugu|Malayalam|Kannada|Bengali|Marathi|Punjabi|Gujarati|Bhojpuri|Urdu|English|Japanese|"
                          r"Korean|Chinese|Mandarin|Spanish|French|German|Russian|Indonesian|Thai|Arabic|Portuguese|Italian|Turkish)")
           _LANG_LABEL_RE = re.compile(
-            r"(?<![A-Za-z])(" + _LANG_NAMES + r")\b\s*(?:\([^)]{0,20}\))?\s*(?:Dub(?:bed)?|Sub(?:bed|s|title|titles)?|Audio|ORG(?:inal)?|Clean)?\s*[–—\-:]",
+            r"(?<![A-Za-z])(" + _LANG_NAMES + r")\b((?:\s+[A-Za-z0-9()+./&']+){0,4})\s*[–—\-:]",
             re.I,
           )
           _ANCHOR_RE = re.compile(r'<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', re.I)
+
+          def _lang_of_label(name: str, desc: str):
+            d = (desc or "").lower()
+            lang = name.lower()
+            if lang != "hindi" and "hindi" not in d:
+              return lang, 0
+            rank = 2 if "sub" in d else (1 if "fan" in d else 0)
+            return "hindi", rank
 
           def _tag_links_with_language(section_html: str):
             anchors = []
@@ -870,23 +878,23 @@ jobs:
 
             marked = _ANCHOR_RE.sub(_stash, section_html or "")
             text = html.unescape(re.sub(r"<[^>]+>", " ", marked))
-            events = [(m.start(), 0, m.group(1).lower()) for m in _LANG_LABEL_RE.finditer(text)]
+            events = [(m.start(), 0, _lang_of_label(m.group(1), m.group(2))) for m in _LANG_LABEL_RE.finditer(text)]
             events += [(m.start(), 1, int(m.group(1))) for m in re.finditer(r"\x00(\d+)\x00", text)]
-            events.sort()
-            cur, out = None, []
+            events.sort(key=lambda e: (e[0], e[1]))
+            cur, out = (None, 0), []
             for _pos, kind, val in events:
               if kind == 0:
                 cur = val
               else:
-                out.append((anchors[val][0], anchors[val][1], cur))
+                out.append((anchors[val][0], anchors[val][1], cur[0], cur[1]))
             return out
 
           def _hindi_links_only(section_html: str):
             tagged = _tag_links_with_language(section_html)
-            langs = {lang for (_h, _i, lang) in tagged if lang}
+            langs = {lang for (_h, _i, lang, _r) in tagged if lang}
             if len(langs) <= 1:
-              return [(h, i) for (h, i, _l) in tagged], ""
-            hindi = [(h, i) for (h, i, lang) in tagged if lang == "hindi"]
+              return [(h, i, r) for (h, i, _l, r) in tagged], ""
+            hindi = [(h, i, r) for (h, i, lang, r) in tagged if lang == "hindi"]
             return hindi, ("filtered" if hindi else "no-hindi")
 
           def extract_raw_hubcloud_episode_map(post_html: str, post_url: str = ""):
@@ -924,7 +932,7 @@ jobs:
                 if lang_note == "no-hindi":
                   log(f"  [Lang] Episode {current_ep}: Hindi link nahi (sirf dusri languages) - skip.")
                 valid_links = []
-                for href, inner in a_tags:
+                for href, inner, lang_rank in a_tags:
                   inner_clean = re.sub(r"<[^>]+>", "", inner).strip().lower()
                   href_lower = href.lower()
 
@@ -946,7 +954,7 @@ jobs:
                   elif "mega" in inner_clean:
                     priority = 9
 
-                  valid_links.append((priority, href))
+                  valid_links.append(((0 if priority <= 2 else 1, lang_rank, priority), href))
 
                 if valid_links:
                   valid_links.sort(key=lambda x: x[0])
@@ -955,7 +963,7 @@ jobs:
             if not episodes_raw:
               a_tags, _lang_note = _hindi_links_only(post_html)
               fallback_links = []
-              for href, inner in a_tags:
+              for href, inner, lang_rank in a_tags:
                 inner_clean = re.sub(r"<[^>]+>", "", inner).strip().lower()
                 href_lower = href.lower()
                 if not _is_episode_candidate_link(href, inner_clean, post_host):
@@ -969,7 +977,7 @@ jobs:
                   priority = 2
                 elif "multquality" in inner_clean or "multiquality" in inner_clean:
                   priority = 3
-                fallback_links.append((priority, href))
+                fallback_links.append(((0 if priority <= 2 else 1, lang_rank, priority), href))
 
               if fallback_links:
                 fallback_links.sort(key=lambda x: x[0])
