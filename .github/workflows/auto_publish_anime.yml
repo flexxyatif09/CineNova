@@ -853,21 +853,27 @@ jobs:
 
             return codedew_url if is_wrapper else None
 
-          _LANG_NAMES = (r"(?:Hindi|Tamil|Telugu|Malayalam|Kannada|Bengali|Marathi|Punjabi|Gujarati|Bhojpuri|Urdu|English|Japanese|"
-                         r"Korean|Chinese|Mandarin|Spanish|French|German|Russian|Indonesian|Thai|Arabic|Portuguese|Italian|Turkish)")
-          _LANG_LABEL_RE = re.compile(
-            r"(?<![A-Za-z])(" + _LANG_NAMES + r")\b((?:\s+[A-Za-z0-9()+./&']+){0,4})\s*[–—\-:]",
+          _OTHER_LANGS_RE = re.compile(
+            r"(?<![A-Za-z])(?:Tamil|Telugu|Malayalam|Kannada|Bengali|Marathi|Punjabi|Gujarati|Bhojpuri|Urdu|English|Japanese|Korean|"
+            r"Chinese|Mandarin|Spanish|French|German|Russian|Indonesian|Thai|Arabic|Portuguese|Italian|Turkish)(?![A-Za-z])",
             re.I,
           )
           _ANCHOR_RE = re.compile(r'<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', re.I)
+          _ROW_LABEL_RE = re.compile(r"([^\x00\n]{1,70}?)\s*[–—\-:]\s*(?=\x00)")
 
-          def _lang_of_label(name: str, desc: str):
-            d = (desc or "").lower()
-            lang = name.lower()
-            if lang != "hindi" and "hindi" not in d:
-              return lang, 0
-            rank = 2 if "sub" in d else (1 if "fan" in d else 0)
-            return "hindi", rank
+          def _row_class(label):
+            if not label:
+              return True, 0
+            low = label.lower()
+            if "hindi" not in low and _OTHER_LANGS_RE.search(label):
+              return False, 0
+            if "untouched" in low:
+              return True, 3
+            if re.search(r"\bsub(?:s|bed|title|titles)?\b", low):
+              return True, 2
+            if re.search(r"\bfan\s*-?\s*dub\b|\bfan\b", low):
+              return True, 1
+            return True, 0
 
           def _tag_links_with_language(section_html: str):
             anchors = []
@@ -877,25 +883,29 @@ jobs:
               return f" \x00{len(anchors) - 1}\x00 "
 
             marked = _ANCHOR_RE.sub(_stash, section_html or "")
+            marked = re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|tr|h[1-6])>", "\n", marked)
             text = html.unescape(re.sub(r"<[^>]+>", " ", marked))
-            events = [(m.start(), 0, _lang_of_label(m.group(1), m.group(2))) for m in _LANG_LABEL_RE.finditer(text)]
+            events = [(m.start(1), 0, re.sub(r"\s+", " ", m.group(1)).strip()) for m in _ROW_LABEL_RE.finditer(text)]
             events += [(m.start(), 1, int(m.group(1))) for m in re.finditer(r"\x00(\d+)\x00", text)]
             events.sort(key=lambda e: (e[0], e[1]))
-            cur, out = (None, 0), []
+            cur, out = None, []
             for _pos, kind, val in events:
               if kind == 0:
                 cur = val
               else:
-                out.append((anchors[val][0], anchors[val][1], cur[0], cur[1]))
+                out.append((anchors[val][0], anchors[val][1], cur))
             return out
 
           def _hindi_links_only(section_html: str):
             tagged = _tag_links_with_language(section_html)
-            langs = {lang for (_h, _i, lang, _r) in tagged if lang}
-            if len(langs) <= 1:
-              return [(h, i, r) for (h, i, _l, r) in tagged], ""
-            hindi = [(h, i, r) for (h, i, lang, r) in tagged if lang == "hindi"]
-            return hindi, ("filtered" if hindi else "no-hindi")
+            kept = []
+            for h, i, label in tagged:
+              keep, rank = _row_class(label)
+              if keep:
+                kept.append((h, i, rank))
+            if tagged and not kept:
+              return [], "no-hindi"
+            return kept, ("filtered" if len(kept) < len(tagged) else "")
 
           def extract_raw_hubcloud_episode_map(post_html: str, post_url: str = ""):
             episodes_raw = {}
@@ -930,7 +940,7 @@ jobs:
 
                 a_tags, lang_note = _hindi_links_only(ep_section)
                 if lang_note == "no-hindi":
-                  log(f"  [Lang] Episode {current_ep}: Hindi link nahi (sirf dusri languages) - skip.")
+                  log(f"  [Lang] Episode {current_ep}: sirf dusri languages (Tamil/Telugu...) hain - skip.")
                 valid_links = []
                 for href, inner, lang_rank in a_tags:
                   inner_clean = re.sub(r"<[^>]+>", "", inner).strip().lower()
@@ -939,7 +949,7 @@ jobs:
                   if not _is_episode_candidate_link(href, inner_clean, post_host):
                     continue
 
-                  if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel"]) or "untouched" in href_lower or href_lower.endswith(".zip"):
+                  if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel", "multquality", "multiquality"]) or "untouched" in href_lower or "multiquality" in href_lower or "multquality" in href_lower or href_lower.endswith(".zip"):
                     continue
 
                   priority = 5
@@ -968,7 +978,7 @@ jobs:
                 href_lower = href.lower()
                 if not _is_episode_candidate_link(href, inner_clean, post_host):
                   continue
-                if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel"]) or "untouched" in href_lower or href_lower.endswith(".zip"):
+                if any(bad in inner_clean for bad in ["untouched", "zip", "telegram", "join", "channel", "multquality", "multiquality"]) or "untouched" in href_lower or "multiquality" in href_lower or "multquality" in href_lower or href_lower.endswith(".zip"):
                   continue
                 priority = 5
                 if "hubcloud" in inner_clean or "hubcloud" in href_lower:
